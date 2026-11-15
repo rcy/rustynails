@@ -9,3 +9,4 @@ pub mod keymap;
 pub mod killring;
 pub mod search;
 pub mod theme;
+pub mod ui;

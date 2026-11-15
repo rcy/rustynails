@@ -1,0 +1,299 @@
+//! Shared ratatui rendering helpers.
+//!
+//! Programs keep their own layout and widgets; these helpers translate the
+//! editor's UI-independent [`Style`] and [`Line`] types into ratatui cells.
+
+use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
+use ratatui::text::{Line as RLine, Span as RSpan};
+
+use crate::buffer::{Color, Line, Pos, Style};
+use crate::search::{Search, SearchDirection};
+
+/// Where to draw the point. During a forward isearch Emacs leaves point at the
+/// end of the match; backward searches leave it at the beginning.
+pub fn display_point(search: &Search, point: Pos) -> Pos {
+    if search.active && search.direction == SearchDirection::Forward {
+        search.match_end.unwrap_or(point)
+    } else {
+        point
+    }
+}
+
+/// Split `cells` into hard-wrapped display rows, preserving every character.
+pub fn wrap_cells(cells: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>> {
+    if width == 0 {
+        return vec![cells.to_vec()];
+    }
+    if cells.is_empty() {
+        return vec![Vec::new()];
+    }
+    cells.chunks(width).map(|chunk| chunk.to_vec()).collect()
+}
+
+/// The visual row and column of `col` when wrapped at `width`.
+pub fn wrap_position(col: usize, width: usize) -> (usize, usize) {
+    match col.checked_div(width) {
+        Some(row) => (row, col % width),
+        None => (0, col),
+    }
+}
+
+/// The first display row to draw. When the logical window reaches the end of
+/// the buffer, anchor the display to the bottom so a wrapping prompt stays
+/// fully visible while point moves within it.
+pub fn display_top(
+    scroll: usize,
+    total: usize,
+    height: usize,
+    cursor: usize,
+    bottom_anchored: bool,
+) -> usize {
+    let mut top = scroll.min(total.saturating_sub(1));
+    if bottom_anchored {
+        top = total.saturating_sub(height);
+    }
+    if cursor < top {
+        top = cursor;
+    }
+    if cursor >= top + height {
+        top = cursor + 1 - height;
+    }
+    top
+}
+
+/// Compose an activity entry's style over the (reversed) mode-line base:
+/// keywords bold, our-mentioned nicks un-reversed so they stand out.
+pub fn track_style(base: RStyle, style: Style) -> RStyle {
+    let mut out = base;
+    if style.bold {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if style.reverse {
+        out = out.remove_modifier(Modifier::REVERSED);
+    }
+    out
+}
+
+pub fn line_cells(line: &Line) -> Vec<(char, Style)> {
+    let mut cells = Vec::new();
+    for span in &line.spans {
+        for ch in span.text.chars() {
+            // Control characters (tabs, etc.) occupy no cell in ratatui but
+            // the terminal may still act on them; show a space instead so every
+            // character is exactly one cell and column math stays aligned.
+            let ch = if ch.is_control() { ' ' } else { ch };
+            cells.push((ch, span.style));
+        }
+    }
+    cells
+}
+
+pub fn apply_highlights(
+    cells: &mut [(char, Style)],
+    row: usize,
+    highlights: &[(Pos, usize)],
+    current: Option<(Pos, usize)>,
+    lazy: Style,
+    isearch: Style,
+) {
+    for (pos, len) in highlights {
+        if pos.row != row {
+            continue;
+        }
+        let is_current = current
+            .is_some_and(|(cpos, clen)| cpos.row == pos.row && cpos.col == pos.col && clen == *len);
+        for i in pos.col..(pos.col + len).min(cells.len()) {
+            cells[i].1.reverse = false;
+            if is_current {
+                cells[i].1.color = isearch.color;
+                cells[i].1.bg = isearch.bg;
+            } else {
+                cells[i].1.bg = lazy.bg;
+            }
+        }
+    }
+}
+
+/// Set the background of the given ranges, leaving each cell's foreground.
+pub fn apply_background(
+    cells: &mut [(char, Style)],
+    row: usize,
+    ranges: &[(Pos, usize)],
+    bg: Color,
+) {
+    for (pos, len) in ranges {
+        if pos.row != row {
+            continue;
+        }
+        for i in pos.col..(pos.col + len).min(cells.len()) {
+            cells[i].1.bg = bg;
+        }
+    }
+}
+
+pub fn place_cursor(cells: &mut Vec<(char, Style)>, col: usize, style: Style) {
+    if col < cells.len() {
+        cells[col].1 = style;
+    } else {
+        cells.push((' ', style));
+    }
+}
+
+pub fn to_rline(cells: &[(char, Style)]) -> RLine<'static> {
+    let mut spans: Vec<RSpan> = Vec::new();
+    let mut current = String::new();
+    let mut current_style: Option<Style> = None;
+    for (ch, style) in cells {
+        match current_style {
+            Some(s) if s == *style => current.push(*ch),
+            Some(s) => {
+                spans.push(RSpan::styled(std::mem::take(&mut current), rstyle(s)));
+                current.push(*ch);
+                current_style = Some(*style);
+            }
+            None => {
+                current.push(*ch);
+                current_style = Some(*style);
+            }
+        }
+    }
+    if let Some(s) = current_style {
+        spans.push(RSpan::styled(current, rstyle(s)));
+    }
+    RLine::from(spans)
+}
+
+pub fn rstyle(style: Style) -> RStyle {
+    let mut out = RStyle::default().fg(rcolor(style.color));
+    if style.bg != Color::Default {
+        out = out.bg(rcolor(style.bg));
+    }
+    if style.bold {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if style.italic {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    if style.underline {
+        out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    if style.dim {
+        out = out.add_modifier(Modifier::DIM);
+    }
+    if style.reverse {
+        out = out.add_modifier(Modifier::REVERSED);
+    }
+    out
+}
+
+pub fn rcolor(color: Color) -> RColor {
+    match color {
+        Color::Default => RColor::Reset,
+        Color::Black => RColor::Black,
+        Color::Red => RColor::Red,
+        Color::Green => RColor::Green,
+        Color::Yellow => RColor::Yellow,
+        Color::Blue => RColor::Blue,
+        Color::Magenta => RColor::Magenta,
+        Color::Cyan => RColor::Cyan,
+        Color::Gray => RColor::Gray,
+        Color::DarkGray => RColor::DarkGray,
+        Color::LightRed => RColor::LightRed,
+        Color::LightGreen => RColor::LightGreen,
+        Color::LightYellow => RColor::LightYellow,
+        Color::LightBlue => RColor::LightBlue,
+        Color::LightMagenta => RColor::LightMagenta,
+        Color::LightCyan => RColor::LightCyan,
+        Color::White => RColor::White,
+        Color::Rgb(r, g, b) => RColor::Rgb(r, g, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_cells_without_losing_characters() {
+        let cells: Vec<(char, Style)> = "abcdef".chars().map(|c| (c, Style::default())).collect();
+        let chunks = wrap_cells(&cells, 4);
+        assert_eq!(chunks.len(), 2);
+        let text: String = chunks.iter().flatten().map(|(c, _)| *c).collect();
+        assert_eq!(text, "abcdef");
+        assert_eq!(chunks[0].len(), 4);
+        assert_eq!(chunks[1].len(), 2);
+    }
+
+    #[test]
+    fn wrap_position_maps_cursor_to_visual_row() {
+        assert_eq!(wrap_position(0, 4), (0, 0));
+        assert_eq!(wrap_position(3, 4), (0, 3));
+        assert_eq!(wrap_position(4, 4), (1, 0));
+        assert_eq!(wrap_position(7, 4), (1, 3));
+    }
+
+    #[test]
+    fn bottom_anchored_window_stays_put_within_wrapped_prompt() {
+        // A three-row prompt ending at display row 24 stays fully visible as
+        // the cursor moves from its start to its end.
+        assert_eq!(display_top(13, 25, 10, 22, true), 15);
+        assert_eq!(display_top(13, 25, 10, 24, true), 15);
+        // Moving above the window's top edge does scroll it.
+        assert_eq!(display_top(13, 25, 10, 14, true), 14);
+    }
+
+    #[test]
+    fn window_scrolls_only_at_the_edges() {
+        assert_eq!(display_top(5, 25, 10, 5, false), 5);
+        assert_eq!(display_top(5, 25, 10, 14, false), 5);
+        assert_eq!(display_top(5, 25, 10, 16, false), 7);
+    }
+
+    #[test]
+    fn control_chars_render_as_spaces() {
+        let cells = line_cells(&Line::plain("a\tb"));
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[1].0, ' ');
+    }
+
+    #[test]
+    fn cursor_style_is_independent_of_the_text_under_it() {
+        let mut cells = vec![('a', Style::fg(Color::Green).bold())];
+        let cursor = Style::fg(Color::Black).bg(Color::Yellow);
+        place_cursor(&mut cells, 0, cursor);
+        assert_eq!(cells[0].1, cursor);
+    }
+
+    #[test]
+    fn isearch_cursor_sits_at_the_match_edge() {
+        let mut search = Search {
+            active: true,
+            direction: SearchDirection::Forward,
+            match_end: Some(Pos::new(0, 4)),
+            ..Search::default()
+        };
+        assert_eq!(display_point(&search, Pos::new(0, 0)), Pos::new(0, 4));
+        search.direction = SearchDirection::Backward;
+        assert_eq!(display_point(&search, Pos::new(0, 0)), Pos::new(0, 0));
+    }
+
+    #[test]
+    fn isearch_uses_lazy_highlight_for_other_matches() {
+        let mut cells = vec![('a', Style::default()); 8];
+        let lazy = Style::fg(Color::White).bg(Color::Rgb(0x66, 0x8b, 0x8b));
+        let isearch = Style::fg(Color::Rgb(0x8b, 0x23, 0x23)).bg(Color::Rgb(0xee, 0x79, 0x9f));
+        let highlights = vec![(Pos::new(0, 0), 2), (Pos::new(0, 4), 2)];
+        apply_highlights(
+            &mut cells,
+            0,
+            &highlights,
+            Some((Pos::new(0, 0), 2)),
+            lazy,
+            isearch,
+        );
+        assert_eq!(cells[0].1.bg, isearch.bg);
+        assert_eq!(cells[0].1.color, isearch.color);
+        assert_eq!(cells[4].1.bg, lazy.bg);
+        assert_eq!(cells[4].1.color, Style::default().color);
+    }
+}

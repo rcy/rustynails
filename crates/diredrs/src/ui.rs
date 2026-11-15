@@ -1,14 +1,15 @@
 //! Rendering with ratatui.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
+use ratatui::style::{Modifier, Style as RStyle};
 use ratatui::text::{Line as RLine, Span as RSpan, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Divider, Prompt, SplitAxis, WindowId, WindowTree, WindowView};
-use crate::buffer::{Color, Line, Pos, Style};
+use crate::buffer::{Color, Pos, Style};
 use emacs::search::{Search, SearchDirection};
+use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.capture_echo_message();
@@ -272,15 +273,6 @@ fn draw_buffer(
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
-/// Where to draw the point. During a forward isearch Emacs leaves point at the
-/// end of the match; backward searches leave it at the beginning.
-fn display_point(search: &Search, point: Pos) -> Pos {
-    if search.active && search.direction == SearchDirection::Forward {
-        search.match_end.unwrap_or(point)
-    } else {
-        point
-    }
-}
 
 fn draw_mode_line(
     frame: &mut Frame,
@@ -348,135 +340,6 @@ fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(text), area);
 }
 
-fn line_cells(line: &Line) -> Vec<(char, Style)> {
-    let mut cells = Vec::new();
-    for span in &line.spans {
-        for ch in span.text.chars() {
-            // Control characters (tabs, etc.) occupy no cell in ratatui but
-            // the terminal may still act on them; show a space instead so every
-            // character is exactly one cell and column math stays aligned.
-            let ch = if ch.is_control() { ' ' } else { ch };
-            cells.push((ch, span.style));
-        }
-    }
-    cells
-}
-
-fn apply_highlights(
-    cells: &mut [(char, Style)],
-    row: usize,
-    highlights: &[(Pos, usize)],
-    current: Option<(Pos, usize)>,
-    lazy: Style,
-    isearch: Style,
-) {
-    for (pos, len) in highlights {
-        if pos.row != row {
-            continue;
-        }
-        let is_current = current
-            .is_some_and(|(cpos, clen)| cpos.row == pos.row && cpos.col == pos.col && clen == *len);
-        for i in pos.col..(pos.col + len).min(cells.len()) {
-            cells[i].1.reverse = false;
-            if is_current {
-                cells[i].1.color = isearch.color;
-                cells[i].1.bg = isearch.bg;
-            } else {
-                cells[i].1.bg = lazy.bg;
-            }
-        }
-    }
-}
-
-/// Set the background of the given ranges, leaving each cell's foreground.
-fn apply_background(cells: &mut [(char, Style)], row: usize, ranges: &[(Pos, usize)], bg: Color) {
-    for (pos, len) in ranges {
-        if pos.row != row {
-            continue;
-        }
-        for i in pos.col..(pos.col + len).min(cells.len()) {
-            cells[i].1.bg = bg;
-        }
-    }
-}
-
-fn place_cursor(cells: &mut Vec<(char, Style)>, col: usize, style: Style) {
-    if col < cells.len() {
-        cells[col].1 = style;
-    } else {
-        cells.push((' ', style));
-    }
-}
-
-fn to_rline(cells: &[(char, Style)]) -> RLine<'static> {
-    let mut spans: Vec<RSpan> = Vec::new();
-    let mut current = String::new();
-    let mut current_style: Option<Style> = None;
-    for (ch, style) in cells {
-        match current_style {
-            Some(s) if s == *style => current.push(*ch),
-            Some(s) => {
-                spans.push(RSpan::styled(std::mem::take(&mut current), rstyle(s)));
-                current.push(*ch);
-                current_style = Some(*style);
-            }
-            None => {
-                current.push(*ch);
-                current_style = Some(*style);
-            }
-        }
-    }
-    if let Some(s) = current_style {
-        spans.push(RSpan::styled(current, rstyle(s)));
-    }
-    RLine::from(spans)
-}
-
-fn rstyle(style: Style) -> RStyle {
-    let mut out = RStyle::default().fg(rcolor(style.color));
-    if style.bg != Color::Default {
-        out = out.bg(rcolor(style.bg));
-    }
-    if style.bold {
-        out = out.add_modifier(Modifier::BOLD);
-    }
-    if style.italic {
-        out = out.add_modifier(Modifier::ITALIC);
-    }
-    if style.underline {
-        out = out.add_modifier(Modifier::UNDERLINED);
-    }
-    if style.dim {
-        out = out.add_modifier(Modifier::DIM);
-    }
-    if style.reverse {
-        out = out.add_modifier(Modifier::REVERSED);
-    }
-    out
-}
-
-fn rcolor(color: Color) -> RColor {
-    match color {
-        Color::Default => RColor::Reset,
-        Color::Black => RColor::Black,
-        Color::Red => RColor::Red,
-        Color::Green => RColor::Green,
-        Color::Yellow => RColor::Yellow,
-        Color::Blue => RColor::Blue,
-        Color::Magenta => RColor::Magenta,
-        Color::Cyan => RColor::Cyan,
-        Color::Gray => RColor::Gray,
-        Color::DarkGray => RColor::DarkGray,
-        Color::LightRed => RColor::LightRed,
-        Color::LightGreen => RColor::LightGreen,
-        Color::LightYellow => RColor::LightYellow,
-        Color::LightBlue => RColor::LightBlue,
-        Color::LightMagenta => RColor::LightMagenta,
-        Color::LightCyan => RColor::LightCyan,
-        Color::White => RColor::White,
-        Color::Rgb(r, g, b) => RColor::Rgb(r, g, b),
-    }
-}
 
 #[cfg(test)]
 mod tests {

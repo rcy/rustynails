@@ -1,14 +1,15 @@
 //! Rendering with ratatui.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
+use ratatui::style::{Modifier, Style as RStyle};
 use ratatui::text::{Line as RLine, Span as RSpan, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Prompt, Viewport};
-use crate::buffer::{Color, Line, Pos, Style};
+use crate::buffer::{Color, Pos, Style};
 use emacs::search::{Search, SearchDirection};
+use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
     let minibuffer = app.minibuffer_height().max(1);
@@ -166,57 +167,6 @@ fn draw_buffer(frame: &mut Frame, app: &App, area: Rect) -> Option<Viewport> {
     })
 }
 
-/// Where to draw the point. During a forward isearch Emacs leaves point at the
-/// end of the match; backward searches leave it at the beginning.
-fn display_point(search: &Search, point: Pos) -> Pos {
-    if search.active && search.direction == SearchDirection::Forward {
-        search.match_end.unwrap_or(point)
-    } else {
-        point
-    }
-}
-
-/// Split `cells` into hard-wrapped display rows, preserving every character.
-fn wrap_cells(cells: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>> {
-    if width == 0 {
-        return vec![cells.to_vec()];
-    }
-    if cells.is_empty() {
-        return vec![Vec::new()];
-    }
-    cells.chunks(width).map(|chunk| chunk.to_vec()).collect()
-}
-
-/// The visual row and column of `col` when wrapped at `width`.
-fn wrap_position(col: usize, width: usize) -> (usize, usize) {
-    match col.checked_div(width) {
-        Some(row) => (row, col % width),
-        None => (0, col),
-    }
-}
-
-/// The first display row to draw. When the logical window reaches the end of
-/// the buffer, anchor the display to the bottom so a wrapping prompt stays
-/// fully visible while point moves within it.
-fn display_top(
-    scroll: usize,
-    total: usize,
-    height: usize,
-    cursor: usize,
-    bottom_anchored: bool,
-) -> usize {
-    let mut top = scroll.min(total.saturating_sub(1));
-    if bottom_anchored {
-        top = total.saturating_sub(height);
-    }
-    if cursor < top {
-        top = cursor;
-    }
-    if cursor >= top + height {
-        top = cursor + 1 - height;
-    }
-    top
-}
 
 fn draw_mode_line(frame: &mut Frame, app: &App, area: Rect) {
     let line = app.current().buffer.point().row + 1;
@@ -248,18 +198,6 @@ fn draw_mode_line(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(RLine::from(spans)).style(base), area);
 }
 
-/// Compose an activity entry's style over the (reversed) mode-line base:
-/// keywords bold, our-mentioned nicks un-reversed so they stand out.
-fn track_style(base: RStyle, style: Style) -> RStyle {
-    let mut out = base;
-    if style.bold {
-        out = out.add_modifier(Modifier::BOLD);
-    }
-    if style.reverse {
-        out = out.remove_modifier(Modifier::REVERSED);
-    }
-    out
-}
 
 fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
     if let Some((prompt, cursor, candidates, selected)) = app.prompt_view() {
@@ -305,115 +243,6 @@ fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(text), area);
 }
 
-fn line_cells(line: &Line) -> Vec<(char, Style)> {
-    let mut cells = Vec::new();
-    for span in &line.spans {
-        for ch in span.text.chars() {
-            cells.push((ch, span.style));
-        }
-    }
-    cells
-}
-
-fn apply_highlights(
-    cells: &mut [(char, Style)],
-    row: usize,
-    highlights: &[(Pos, usize)],
-    current: Option<(Pos, usize)>,
-    lazy: Style,
-    isearch: Style,
-) {
-    for (pos, len) in highlights {
-        if pos.row != row {
-            continue;
-        }
-        let is_current = current
-            .is_some_and(|(cpos, clen)| cpos.row == pos.row && cpos.col == pos.col && clen == *len);
-        for i in pos.col..(pos.col + len).min(cells.len()) {
-            cells[i].1.reverse = false;
-            if is_current {
-                cells[i].1.color = isearch.color;
-                cells[i].1.bg = isearch.bg;
-            } else {
-                cells[i].1.bg = lazy.bg;
-            }
-        }
-    }
-}
-
-fn place_cursor(cells: &mut Vec<(char, Style)>, col: usize, style: Style) {
-    if col < cells.len() {
-        cells[col].1 = style;
-    } else {
-        cells.push((' ', style));
-    }
-}
-
-fn to_rline(cells: &[(char, Style)]) -> RLine<'static> {
-    let mut spans: Vec<RSpan> = Vec::new();
-    let mut current = String::new();
-    let mut current_style: Option<Style> = None;
-    for (ch, style) in cells {
-        match current_style {
-            Some(s) if s == *style => current.push(*ch),
-            Some(s) => {
-                spans.push(RSpan::styled(std::mem::take(&mut current), rstyle(s)));
-                current.push(*ch);
-                current_style = Some(*style);
-            }
-            None => {
-                current.push(*ch);
-                current_style = Some(*style);
-            }
-        }
-    }
-    if let Some(s) = current_style {
-        spans.push(RSpan::styled(current, rstyle(s)));
-    }
-    RLine::from(spans)
-}
-
-fn rstyle(style: Style) -> RStyle {
-    let mut out = RStyle::default()
-        .fg(rcolor(style.color))
-        .bg(rcolor(style.bg));
-    if style.bold {
-        out = out.add_modifier(Modifier::BOLD);
-    }
-    if style.dim {
-        out = out.add_modifier(Modifier::DIM);
-    }
-    if style.reverse {
-        out = out.add_modifier(Modifier::REVERSED);
-    }
-    if style.underline {
-        out = out.add_modifier(Modifier::UNDERLINED);
-    }
-    out
-}
-
-fn rcolor(color: Color) -> RColor {
-    match color {
-        Color::Default => RColor::Reset,
-        Color::Black => RColor::Black,
-        Color::Red => RColor::Red,
-        Color::Green => RColor::Green,
-        Color::Yellow => RColor::Yellow,
-        Color::Blue => RColor::Blue,
-        Color::Magenta => RColor::Magenta,
-        Color::Cyan => RColor::Cyan,
-        Color::Gray => RColor::Gray,
-        Color::DarkGray => RColor::DarkGray,
-        Color::LightRed => RColor::LightRed,
-        Color::LightGreen => RColor::LightGreen,
-        Color::LightYellow => RColor::LightYellow,
-        Color::LightBlue => RColor::LightBlue,
-        Color::LightMagenta => RColor::LightMagenta,
-        Color::LightCyan => RColor::LightCyan,
-        Color::White => RColor::White,
-        Color::Rgb(r, g, b) => RColor::Rgb(r, g, b),
-    }
-}
 
 #[cfg(test)]
 mod tests {

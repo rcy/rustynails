@@ -23,23 +23,27 @@ The shared `emacs` crate owns the program-agnostic pieces:
   prompt-aware and read-only buffers
 - `keymap` — Emacs key translation
 - `edit` — shared text-editing commands
-- `prompt` — minibuffer prompt editing
+- `prompt` — minibuffer prompt state and key routing
 - `isearch` — incremental search
 - `arg` — universal/numeric arguments
-- `kill` — kill/yank commands and clipboard mirroring
-- `input`, `killring`, `search`, `state` — editor state
-- `window` — window layout tree, splits, and helpers
+- `kill`, `killring` — kill/yank commands, kill state, and clipboard mirroring
+- `input`, `search`, `state` — editor state
+- `window` — window layout tree, `WindowSet`, splits, focus, and drag state
 - `registry` — buffer ordering plus host hooks for switching and killing
-- `config` — the shared `[ui]` section
-- `theme`, `ui`, `text`, `clipboard` — faces, pane/minibuffer rendering, and
-  small helpers
+- `config` — the shared `[ui]` section, config paths, and template loading
+- `theme`, `ui`, `text`, `clipboard` — faces, frame/pane/minibuffer rendering,
+  and small helpers
+- `terminal`, `paste` — terminal setup, full-frame repaint, and paste helpers
 
 Both programs support Emacs-style windows: `C-x 2`, `C-x 3`, `C-x 0`,
 `C-x 1`, `C-x o`, `C-x 4 b`, directional movement with
 `M-g M-f/b/p/n`, numeric focus with `M-g 1-9/0`, and mouse divider
 dragging.
 
-Program-specific behavior stays in each binary crate.
+The programs remain separate binaries. Their own `App` state, buffer
+metadata, configuration sections, event loops, and content rendering stay in
+the binary crates. IRC protocol and Dired/hexl/shell behavior are likewise
+program-specific.
 
 ## Usage
 

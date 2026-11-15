@@ -138,39 +138,7 @@ pub struct NickServConfig {
     pub service: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct UiConfig {
-    pub timestamp_format: String,
-    pub scrollback_lines: usize,
-    /// Word-wrap messages at this many columns (0 disables wrapping).
-    pub fill_column: usize,
-    /// Mirror kills/copies to the system clipboard via OSC 52.
-    pub clipboard: bool,
-    /// Show buffers with pending activity in the terminal title (OSC 2).
-    pub title_badge: bool,
-    /// Which rcirc face variant to use: `"dark"` (default) or `"light"`.
-    pub background: Background,
-    /// Cursor foreground color (a name like `"black"` or `#rrggbb`).
-    pub cursor_fg: String,
-    /// Cursor background color.
-    pub cursor_bg: String,
-}
-
-impl Default for UiConfig {
-    fn default() -> Self {
-        UiConfig {
-            timestamp_format: "%H:%M".to_string(),
-            scrollback_lines: 100_000,
-            fill_column: 80,
-            clipboard: true,
-            title_badge: true,
-            background: Background::Dark,
-            cursor_fg: "black".to_string(),
-            cursor_bg: "yellow".to_string(),
-        }
-    }
-}
+pub use emacs::config::UiConfig;
 
 /// Default configuration file contents written when none exists.
 pub const TEMPLATE: &str = r##"# cricr configuration

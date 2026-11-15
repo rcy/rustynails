@@ -23,42 +23,7 @@ pub struct ShellConfig {
     pub program: ShellProgram,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct UiConfig {
-    /// Which face variant to use: `"dark"` (default) or `"light"`.
-    pub background: Background,
-    /// List dotfiles, like `ls -a`.
-    pub show_hidden: bool,
-    /// Show file sizes in human-readable units (K, M, G), like `ls -h`.
-    pub human_sizes: bool,
-    /// Lines kept above and below point before the view scrolls
-    /// (Emacs' `scroll-margin`).
-    pub scroll_margin: usize,
-    /// Delay in milliseconds before `M-g` shows the window-number overlay.
-    pub window_number_delay_ms: u64,
-    /// Capture mouse events, including divider dragging.
-    pub mouse: bool,
-    /// Cursor foreground color (a name like `"black"` or `#rrggbb`).
-    pub cursor_fg: String,
-    /// Cursor background color.
-    pub cursor_bg: String,
-}
-
-impl Default for UiConfig {
-    fn default() -> Self {
-        UiConfig {
-            background: Background::Dark,
-            show_hidden: true,
-            human_sizes: true,
-            scroll_margin: 1,
-            window_number_delay_ms: 250,
-            mouse: true,
-            cursor_fg: "black".to_string(),
-            cursor_bg: "yellow".to_string(),
-        }
-    }
-}
+pub use emacs::config::UiConfig;
 
 /// Default configuration file contents written when none exists.
 pub const TEMPLATE: &str = r##"# diredrs configuration

@@ -22,8 +22,10 @@ use crate::history;
 use emacs::arg::ArgState;
 use emacs::input::History;
 use emacs::keymap::{self, Action};
+use emacs::kill::KillOutcome;
 use emacs::killring::KillRing;
 use emacs::search::{Search, SearchDirection};
+use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
 
 /// What kind of conversation a buffer represents.
@@ -79,28 +81,12 @@ enum Prefix {
     Help,
 }
 
-/// The kind of the previous editing command, for kill/yank chaining.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum LastCommand {
-    #[default]
-    Other,
-    Kill,
-    Yank,
-}
-
 /// Where `C-l` (`recenter-top-bottom`) put point's line last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecenterPos {
     Middle,
     Top,
     Bottom,
-}
-
-/// State for cycling through `M-/` (dabbrev) expansions.
-#[derive(Debug, Clone, Default)]
-struct Dabbrev {
-    expansions: Vec<String>,
-    index: usize,
 }
 
 /// One connection's shared state.
@@ -2851,21 +2837,7 @@ impl App {
     /// Add text to the kill ring and mirror the result to the system
     /// clipboard (OSC 52).
     fn kill_new(&mut self, text: &str, append: bool) {
-        self.kill_ring.push(text, append);
-        if let Some(top) = self.kill_ring.current() {
-            self.set_clipboard(&top);
-        }
-    }
-
-    fn set_clipboard(&self, text: &str) {
-        if !self.clipboard {
-            return;
-        }
-        if let Some(sequence) = osc52_sequence(text) {
-            let mut out = std::io::stdout();
-            let _ = std::io::Write::write_all(&mut out, sequence.as_bytes());
-            let _ = std::io::Write::flush(&mut out);
-        }
+        emacs::kill::kill_new(&mut self.kill_ring, self.clipboard, text, append);
     }
 
     /// `C-x C-x`: swap point and mark.
@@ -2875,107 +2847,51 @@ impl App {
         }
     }
 
-    /// `M-w`: save the region to the kill ring (no deletion).
-    fn copy_region(&mut self, prev: LastCommand) {
+    fn kill_context(&mut self) -> emacs::kill::KillContext<'_> {
         let i = self.current;
-        let Some((start, end)) = self.buffers[i].buffer.region() else {
-            self.message = Some("The mark is not set now, so there is no region".to_string());
-            return;
-        };
-        let Some(text) = self.buffers[i].buffer.region_text() else {
-            return;
-        };
-        self.kill_new(&text, prev == LastCommand::Kill);
-        self.last_command = LastCommand::Kill;
-
-        if start == end {
-            return;
-        }
-        // Emacs `indicate-copied-region`: flash the far end of the region, or
-        // echo `Saved text until "…"` if it is off screen.
-        let point = self.buffers[i].buffer.point();
-        let other = if point == end { start } else { end };
-        if self.visible_row(i, other.row) {
-            self.copy_flash = Some((point, Instant::now() + Duration::from_millis(220)));
-            self.buffers[i].buffer.set_point(other);
-        } else {
-            let snippet = snippet(&text);
-            self.message = Some(format!("Saved text until \"{snippet}\""));
+        emacs::kill::KillContext {
+            buffer: &mut self.buffers[i].buffer,
+            ring: &mut self.kill_ring,
+            last_yank: &mut self.last_yank,
+            last_command: &mut self.last_command,
+            clipboard: self.clipboard,
+            height: self.viewport_rows,
+            now: Instant::now(),
         }
     }
 
-    /// Whether `row` is currently within the buffer viewport.
-    fn visible_row(&self, buf: usize, row: usize) -> bool {
-        let height = self.viewport_rows.max(1);
-        let point = self.buffers[buf].buffer.point();
-        let mut top = self.buffers[buf].buffer.scroll();
-        if point.row < top {
-            top = point.row;
+    /// `M-w`: save the region to the kill ring (no deletion).
+    fn copy_region(&mut self, prev: LastCommand) {
+        let outcome = emacs::kill::copy_region(&mut self.kill_context(), prev);
+        match outcome {
+            KillOutcome::Copied { flash } => self.copy_flash = flash,
+            KillOutcome::Message(message) => self.message = Some(message),
+            KillOutcome::Handled => {}
         }
-        if point.row >= top + height {
-            top = point.row + 1 - height;
-        }
-        row >= top && row < top + height
     }
 
     /// `C-w`: kill the region (delete and save to the kill ring).
     fn kill_region(&mut self, prev: LastCommand) {
-        let i = self.current;
-        let Some((start, end)) = self.buffers[i].buffer.region() else {
-            self.message = Some("The mark is not set now, so there is no region".to_string());
-            return;
-        };
-        let Some(text) = self.buffers[i].buffer.region_text() else {
-            return;
-        };
-        if self.buffers[i].buffer.delete_region(start, end) {
-            self.kill_new(&text, prev == LastCommand::Kill);
-            self.last_command = LastCommand::Kill;
-        } else {
-            self.message = Some("Text is read-only".to_string());
+        let outcome = emacs::kill::kill_region(&mut self.kill_context(), prev);
+        if let KillOutcome::Message(message) = outcome {
+            self.message = Some(message);
         }
     }
 
     /// `C-y`: insert the most recent kill.
     fn yank(&mut self) {
-        let Some(text) = self.kill_ring.yank() else {
-            self.message = Some("Kill ring is empty".to_string());
-            return;
-        };
-        let i = self.current;
-        if !self.buffers[i].buffer.editable() {
-            self.message = Some("Text is read-only".to_string());
-            return;
+        let outcome = emacs::kill::yank(&mut self.kill_context());
+        if let KillOutcome::Message(message) = outcome {
+            self.message = Some(message);
         }
-        let start = self.buffers[i].buffer.point();
-        self.buffers[i].buffer.insert_str(&text);
-        let end = self.buffers[i].buffer.point();
-        self.last_yank = Some((start, end));
-        self.last_command = LastCommand::Yank;
     }
 
     /// `M-y`: replace the just-yanked text with the previous kill.
     fn yank_pop(&mut self, prev: LastCommand) {
-        if prev != LastCommand::Yank {
-            self.message = Some("Previous command was not a yank".to_string());
-            return;
+        let outcome = emacs::kill::yank_pop(&mut self.kill_context(), prev);
+        if let KillOutcome::Message(message) = outcome {
+            self.message = Some(message);
         }
-        let Some((start, end)) = self.last_yank else {
-            return;
-        };
-        let i = self.current;
-        if !self.buffers[i].buffer.delete_region(start, end) {
-            return;
-        }
-        let Some(text) = self.kill_ring.yank_pop() else {
-            return;
-        };
-        self.buffers[i].buffer.set_point(start);
-        let start = self.buffers[i].buffer.point();
-        self.buffers[i].buffer.insert_str(&text);
-        let end = self.buffers[i].buffer.point();
-        self.last_yank = Some((start, end));
-        self.last_command = LastCommand::Yank;
     }
 
     fn history_prev(&mut self) {
@@ -4176,17 +4092,6 @@ fn help_lines() -> Vec<String> {
     .collect()
 }
 
-/// The OSC 52 escape sequence that sets the system clipboard to `text`
-/// (`None` for empty text).
-fn osc52_sequence(text: &str) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    use base64::Engine;
-    let payload = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    Some(format!("\u{1b}]52;c;{payload}\u{7}"))
-}
-
 /// The OSC 2 escape sequence that sets the terminal title. Control characters
 /// are stripped so a buffer name can never inject an escape sequence, and the
 /// result is length-capped.
@@ -4197,16 +4102,6 @@ fn title_sequence(title: &str) -> String {
         .take(120)
         .collect();
     format!("\u{1b}]2;{sanitized}\u{7}")
-}
-
-/// A one-line, length-limited rendering of region text for the `M-w` echo.
-fn snippet(text: &str) -> String {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.chars().count() > 40 {
-        joined.chars().take(40).collect::<String>() + "…"
-    } else {
-        joined
-    }
 }
 
 /// Whether a drained burst of terminal events is a multiline paste: it carries
@@ -4379,6 +4274,8 @@ fn event_time(tags: &[Tag]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emacs::clipboard::osc52_sequence;
+    use emacs::text::snippet;
 
     #[test]
     fn abbreviate_shortest_unique_prefixes() {

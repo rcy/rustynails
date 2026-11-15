@@ -5,11 +5,15 @@
 
 pub mod arg;
 pub mod buffer;
+pub mod clipboard;
 pub mod input;
 pub mod isearch;
 pub mod keymap;
+pub mod kill;
 pub mod killring;
 pub mod prompt;
 pub mod search;
+pub mod state;
+pub mod text;
 pub mod theme;
 pub mod ui;

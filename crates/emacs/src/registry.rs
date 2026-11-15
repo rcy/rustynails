@@ -124,6 +124,30 @@ pub fn previous_buffer_name<T: Named>(entries: &[T], previous: usize) -> String 
         .unwrap_or_default()
 }
 
+/// Buffers whose names contain `input` (case-insensitive), most recently
+/// visited first. `include_current` keeps the current buffer in the list.
+pub fn buffer_candidates<T: Named + VisitOrder>(
+    entries: &[T],
+    current: usize,
+    include_current: bool,
+    input: &str,
+    limit: usize,
+) -> Vec<usize> {
+    let needle = input.to_lowercase();
+    let mut candidates: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(i, entry)| {
+            (include_current || *i != current)
+                && (needle.is_empty() || entry.name().to_lowercase().contains(&needle))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    candidates.sort_by_key(|&i| std::cmp::Reverse(entries[i].last_visited()));
+    candidates.truncate(limit);
+    candidates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +198,13 @@ mod tests {
         assert_eq!(most_recent_excluding(&entries(), 2), Some(1));
         assert_eq!(replacement_after_kill(&entries(), 0, 2), Some(0));
         assert_eq!(previous_buffer_name(&entries(), 1), "a");
+    }
+
+    #[test]
+    fn candidates_match_substrings_and_recent_order() {
+        let entries = entries();
+        assert_eq!(buffer_candidates(&entries, 0, false, "", 5), vec![2, 1]);
+        assert_eq!(buffer_candidates(&entries, 0, true, "", 2), vec![2, 1]);
+        assert_eq!(buffer_candidates(&entries, 0, true, "B", 5), vec![2]);
     }
 }

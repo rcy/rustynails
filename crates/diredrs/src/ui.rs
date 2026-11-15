@@ -2,12 +2,11 @@
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style as RStyle};
-use ratatui::text::{Line as RLine, Span as RSpan, Text};
+use ratatui::text::{Line as RLine, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, Prompt, SplitAxis, WindowId, WindowView};
-use crate::buffer::Style;
+use crate::app::{App, Prompt, SplitAxis, WindowView};
 use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -74,7 +73,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     app.set_dividers(dividers);
     if app.show_window_numbers() {
-        draw_window_numbers(frame, app, &panes);
+        draw_window_numbers(frame, app.cursor_style, &panes, |id| app.window_number(id));
     }
     draw_minibuffer(
         frame,
@@ -89,53 +88,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             show_prompt_cursor: true,
         },
     );
-}
-
-const DIGIT_PATTERNS: [[&str; 5]; 10] = [
-    ["███", "█ █", "█ █", "█ █", "███"],
-    [" █ ", "██ ", " █ ", " █ ", "███"],
-    ["███", "  █", "███", "█  ", "███"],
-    ["███", "  █", "███", "  █", "███"],
-    ["█ █", "█ █", "███", "  █", "  █"],
-    ["███", "█  ", "███", "  █", "███"],
-    ["███", "█  ", "███", "█ █", "███"],
-    ["███", "  █", "  █", "  █", "  █"],
-    ["███", "█ █", "███", "█ █", "███"],
-    ["███", "█ █", "███", "  █", "███"],
-];
-
-fn window_number_style(cursor: Style) -> Style {
-    Style {
-        color: cursor.bg,
-        bg: cursor.color,
-        ..cursor
-    }
-}
-
-fn draw_window_numbers(frame: &mut Frame, app: &App, panes: &[(WindowId, Rect, Rect)]) {
-    let style = rstyle(window_number_style(app.cursor_style));
-    for &(id, area, _) in panes {
-        let Some(number) = app.window_number(id) else {
-            continue;
-        };
-        let pattern = &DIGIT_PATTERNS[usize::from(number)];
-        if area.width >= 3 && area.height >= 5 {
-            let x = area.x + (area.width - 3) / 2;
-            let y = area.y + (area.height - 5) / 2;
-            let lines: Vec<RLine> = pattern
-                .iter()
-                .map(|row| RLine::from(RSpan::styled((*row).to_string(), style)))
-                .collect();
-            frame.render_widget(Paragraph::new(Text::from(lines)), Rect::new(x, y, 3, 5));
-        } else if area.width > 0 && area.height > 0 {
-            let x = area.x + (area.width - 1) / 2;
-            let y = area.y + (area.height - 1) / 2;
-            frame.render_widget(
-                Paragraph::new(number.to_string()).style(style),
-                Rect::new(x, y, 1, 1),
-            );
-        }
-    }
 }
 
 fn draw_buffer(
@@ -245,7 +197,7 @@ fn draw_mode_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::{Color, Line, Pos};
+    use crate::buffer::{Color, Line, Pos, Style};
     use emacs::search::{Search, SearchDirection};
 
     #[test]
@@ -253,14 +205,6 @@ mod tests {
         let cells = line_cells(&Line::plain("a\tb"));
         assert_eq!(cells.len(), 3);
         assert_eq!(cells[1].0, ' ');
-    }
-
-    #[test]
-    fn window_number_style_swaps_foreground_and_background() {
-        let cursor = Style::fg(Color::Black).bg(Color::Yellow);
-        let style = window_number_style(cursor);
-        assert_eq!(style.color, Color::Yellow);
-        assert_eq!(style.bg, Color::Black);
     }
 
     #[test]

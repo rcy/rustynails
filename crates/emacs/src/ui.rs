@@ -262,6 +262,61 @@ pub fn draw_vertical_border(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
+const DIGIT_PATTERNS: [[&str; 5]; 10] = [
+    ["███", "█ █", "█ █", "█ █", "███"],
+    [" █ ", "██ ", " █ ", " █ ", "███"],
+    ["███", "  █", "███", "█  ", "███"],
+    ["███", "  █", "███", "  █", "███"],
+    ["█ █", "█ █", "███", "  █", "  █"],
+    ["███", "█  ", "███", "  █", "███"],
+    ["███", "█  ", "███", "█ █", "███"],
+    ["███", "  █", "  █", "  █", "  █"],
+    ["███", "█ █", "███", "█ █", "███"],
+    ["███", "█ █", "███", "  █", "███"],
+];
+
+pub fn window_number_style(cursor: Style) -> Style {
+    Style {
+        color: cursor.bg,
+        bg: cursor.color,
+        ..cursor
+    }
+}
+
+/// Draw large window numbers over each pane, used by the idle `M-g` overlay.
+pub fn draw_window_numbers<F>(
+    frame: &mut Frame,
+    cursor_style: Style,
+    panes: &[(WindowId, Rect, Rect)],
+    number: F,
+) where
+    F: Fn(WindowId) -> Option<u8>,
+{
+    let style = rstyle(window_number_style(cursor_style));
+    for &(id, area, _) in panes {
+        let Some(number) = number(id) else {
+            continue;
+        };
+        let pattern = &DIGIT_PATTERNS[usize::from(number)];
+        if area.width >= 3 && area.height >= 5 {
+            let x = area.x + (area.width - 3) / 2;
+            let y = area.y + (area.height - 5) / 2;
+            let lines: Vec<RLine> = pattern
+                .iter()
+                .map(|row| RLine::from(RSpan::styled((*row).to_string(), style)))
+                .collect();
+            frame.render_widget(Paragraph::new(Text::from(lines)), Rect::new(x, y, 3, 5));
+        } else if area.width > 0 && area.height > 0 {
+            let x = area.x + (area.width - 1) / 2;
+            let y = area.y + (area.height - 1) / 2;
+            frame.render_widget(
+                Paragraph::new(number.to_string()).style(style),
+                Rect::new(x, y, 1, 1),
+            );
+        }
+    }
+}
+
 /// Everything the shared minibuffer renderer needs.
 pub struct MinibufferView<'a> {
     /// The active prompt as `(prompt line, cursor column, candidates, selected
@@ -400,6 +455,14 @@ mod tests {
         let cells = line_cells(&Line::plain("a\tb"));
         assert_eq!(cells.len(), 3);
         assert_eq!(cells[1].0, ' ');
+    }
+
+    #[test]
+    fn window_number_style_swaps_foreground_and_background() {
+        let cursor = Style::fg(Color::Black).bg(Color::Yellow);
+        let style = window_number_style(cursor);
+        assert_eq!(style.color, Color::Yellow);
+        assert_eq!(style.bg, Color::Black);
     }
 
     #[test]

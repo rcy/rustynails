@@ -32,8 +32,8 @@ use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
 use emacs::window::{
-    buffer_char_size, capture_view, divider_contains, interval_gap, remove_leaf, resize_split,
-    restore_view, split_leaf, window_ids,
+    buffer_char_size, capture_view, display_number, divider_drag_at, neighbor, remove_leaf,
+    restore_view, sensible_split_axis, split_leaf, window_ids, DividerDrag, WindowDirection,
 };
 pub use emacs::window::{
     Divider, SplitAxis, Window, WindowHistoryEntry, WindowId, WindowTree, WindowView,
@@ -263,22 +263,6 @@ struct DiredEdit {
     old_point: Pos,
     /// Edited names, one per `Dired.entries` item.
     names: Vec<String>,
-}
-
-/// A direction for `M-g M-f/b/p/n` window movement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowDirection {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-#[derive(Debug, Clone)]
-struct DividerDrag {
-    axis: SplitAxis,
-    container: Rect,
-    path: Vec<usize>,
 }
 
 /// What an active minibuffer prompt is asking for.
@@ -708,11 +692,7 @@ impl App {
     /// The displayed number for a window: 1-9, then 0 for the tenth window.
     pub(crate) fn window_number(&self, id: WindowId) -> Option<u8> {
         let index = self.window_ids().iter().position(|window| *window == id)?;
-        match index {
-            0..=8 => Some(index as u8 + 1),
-            9 => Some(0),
-            _ => None,
-        }
+        display_number(index)
     }
 
     fn window_ids(&self) -> Vec<WindowId> {
@@ -913,61 +893,7 @@ impl App {
     }
 
     fn focus_direction(&mut self, direction: WindowDirection) {
-        let Some(active) = self
-            .window_areas
-            .iter()
-            .find(|(id, _)| *id == self.active_window)
-            .map(|(_, area)| *area)
-        else {
-            self.message = Some("No window in that direction".to_string());
-            return;
-        };
-        let active_left = u32::from(active.x);
-        let active_top = u32::from(active.y);
-        let active_right = active_left + u32::from(active.width);
-        let active_bottom = active_top + u32::from(active.height);
-
-        let mut best: Option<(u32, WindowId)> = None;
-        for (id, area) in &self.window_areas {
-            if *id == self.active_window {
-                continue;
-            }
-            let left = u32::from(area.x);
-            let top = u32::from(area.y);
-            let right = left + u32::from(area.width);
-            let bottom = top + u32::from(area.height);
-            let (in_direction, primary, perpendicular) = match direction {
-                WindowDirection::Right if left >= active_right => (
-                    true,
-                    left - active_right,
-                    interval_gap(top, bottom, active_top, active_bottom),
-                ),
-                WindowDirection::Left if right <= active_left => (
-                    true,
-                    active_left - right,
-                    interval_gap(top, bottom, active_top, active_bottom),
-                ),
-                WindowDirection::Down if top >= active_bottom => (
-                    true,
-                    top - active_bottom,
-                    interval_gap(left, right, active_left, active_right),
-                ),
-                WindowDirection::Up if bottom <= active_top => (
-                    true,
-                    active_top - bottom,
-                    interval_gap(left, right, active_left, active_right),
-                ),
-                _ => (false, 0, 0),
-            };
-            if !in_direction {
-                continue;
-            }
-            let score = primary + perpendicular * 2;
-            if best.is_none_or(|(best_score, _)| score < best_score) {
-                best = Some((score, *id));
-            }
-        }
-        if let Some((_, id)) = best {
+        if let Some(id) = neighbor(self.active_window, &self.window_areas, direction) {
             self.select_window(id);
         } else {
             self.message = Some(format!(
@@ -983,11 +909,7 @@ impl App {
     }
 
     fn sensible_split_axis(&self) -> SplitAxis {
-        if self.viewport_cols > self.viewport_rows {
-            SplitAxis::Right
-        } else {
-            SplitAxis::Below
-        }
+        sensible_split_axis(self.viewport_cols, self.viewport_rows)
     }
 
     fn switch_buffer_in_other_window(&mut self, idx: usize) {
@@ -3182,52 +3104,13 @@ impl App {
         use crossterm::event::{MouseButton, MouseEventKind};
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.divider_drag = self
-                    .dividers
-                    .iter()
-                    .find(|d| divider_contains(d.rect, mouse.column, mouse.row))
-                    .map(|d| DividerDrag {
-                        axis: d.axis,
-                        container: d.container,
-                        path: d.path.clone(),
-                    });
+                self.divider_drag = divider_drag_at(&self.dividers, mouse.column, mouse.row);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let Some(drag) = self.divider_drag.clone() else {
                     return;
                 };
-                let (first_weight, second_weight) = match drag.axis {
-                    SplitAxis::Right => {
-                        if drag.container.width < 3 {
-                            return;
-                        }
-                        let content = u32::from(drag.container.width) - 1;
-                        let x = u32::from(mouse.column).clamp(
-                            u32::from(drag.container.x) + 1,
-                            u32::from(drag.container.x) + content - 1,
-                        );
-                        let first = x - u32::from(drag.container.x);
-                        (first as u16, (content - first) as u16)
-                    }
-                    SplitAxis::Below => {
-                        if drag.container.height < 4 {
-                            return;
-                        }
-                        let total = u32::from(drag.container.height);
-                        let y = u32::from(mouse.row).clamp(
-                            u32::from(drag.container.y) + 1,
-                            u32::from(drag.container.y) + total - 3,
-                        );
-                        let first = y - u32::from(drag.container.y) + 1;
-                        (first as u16, (total - first) as u16)
-                    }
-                };
-                resize_split(
-                    &mut self.window_tree,
-                    &drag.path,
-                    first_weight,
-                    second_weight,
-                );
+                drag.resize(&mut self.window_tree, mouse.column, mouse.row);
             }
             MouseEventKind::Up(MouseButton::Left) => self.divider_drag = None,
             _ => {}
@@ -4531,21 +4414,7 @@ impl App {
     }
 
     fn buffer_candidates(&self, input: &str, include_current: bool) -> Vec<usize> {
-        let needle = input.to_lowercase();
-        let mut candidates: Vec<usize> = self
-            .buffers
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| {
-                (include_current || *i != self.current)
-                    && (needle.is_empty() || b.name.to_lowercase().contains(&needle))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        // Most recently visited first, so the current buffer leads the list.
-        candidates.sort_by_key(|&i| std::cmp::Reverse(self.buffers[i].last_visited));
-        candidates.truncate(5);
-        candidates
+        emacs::registry::buffer_candidates(&self.buffers, self.current, include_current, input, 5)
     }
 
     fn switch_candidates(&self, input: &str) -> Vec<usize> {

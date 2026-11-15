@@ -1854,20 +1854,7 @@ impl App {
     /// Buffers matching `input` (case-insensitive substring), most recently
     /// visited first. `include_current` keeps the current buffer in the list.
     fn buffer_candidates(&self, input: &str, include_current: bool) -> Vec<usize> {
-        let needle = input.to_lowercase();
-        let mut v: Vec<usize> = self
-            .buffers
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| {
-                (include_current || *i != self.current)
-                    && (needle.is_empty() || b.target.to_lowercase().contains(&needle))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        v.sort_by_key(|&i| std::cmp::Reverse(self.buffers[i].last_visited));
-        v.truncate(5);
-        v
+        emacs::registry::buffer_candidates(&self.buffers, self.current, include_current, input, 5)
     }
 
     /// Buffers matching `input`, excluding the current one (for switching).

@@ -41,6 +41,15 @@ pub enum SplitAxis {
     Right,
 }
 
+/// A direction for `M-g M-f/b/p/n` window movement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 /// The binary tree describing the window layout.
 #[derive(Debug, Clone)]
 pub enum WindowTree {
@@ -61,6 +70,73 @@ pub struct Divider {
     pub rect: Rect,
     pub container: Rect,
     pub path: Vec<usize>,
+}
+
+/// A divider drag in progress.
+#[derive(Debug, Clone)]
+pub struct DividerDrag {
+    pub axis: SplitAxis,
+    pub container: Rect,
+    pub path: Vec<usize>,
+}
+
+impl DividerDrag {
+    pub fn from_divider(divider: &Divider) -> Self {
+        DividerDrag {
+            axis: divider.axis,
+            container: divider.container,
+            path: divider.path.clone(),
+        }
+    }
+
+    /// Move the divider under the pointer, clamping to the split's usable
+    /// range. Returns whether the tree was resized.
+    pub fn resize(&self, tree: &mut WindowTree, column: u16, row: u16) -> bool {
+        let (first_weight, second_weight) = match self.axis {
+            SplitAxis::Right => {
+                if self.container.width < 3 {
+                    return false;
+                }
+                let content = u32::from(self.container.width) - 1;
+                let x = u32::from(column).clamp(
+                    u32::from(self.container.x) + 1,
+                    u32::from(self.container.x) + content - 1,
+                );
+                let first = x - u32::from(self.container.x);
+                (first as u16, (content - first) as u16)
+            }
+            SplitAxis::Below => {
+                if self.container.height < 4 {
+                    return false;
+                }
+                let total = u32::from(self.container.height);
+                let y = u32::from(row).clamp(
+                    u32::from(self.container.y) + 1,
+                    u32::from(self.container.y) + total - 3,
+                );
+                let first = y - u32::from(self.container.y) + 1;
+                (first as u16, (total - first) as u16)
+            }
+        };
+        resize_split(tree, &self.path, first_weight, second_weight)
+    }
+}
+
+/// The divider under `(column, row)`, ready to drag.
+pub fn divider_drag_at(dividers: &[Divider], column: u16, row: u16) -> Option<DividerDrag> {
+    dividers
+        .iter()
+        .find(|divider| divider_contains(divider.rect, column, row))
+        .map(DividerDrag::from_divider)
+}
+
+/// The displayed number for a window: 1-9, then 0 for the tenth window.
+pub fn display_number(index: usize) -> Option<u8> {
+    match index {
+        0..=8 => Some(index as u8 + 1),
+        9 => Some(0),
+        _ => None,
+    }
 }
 
 pub fn capture_view(buffer: &Buffer) -> WindowView {
@@ -103,6 +179,75 @@ pub fn interval_gap(start: u32, end: u32, other_start: u32, other_end: u32) -> u
         other_start - end
     } else {
         start.saturating_sub(other_end)
+    }
+}
+
+/// The window in `direction` from the active one, preferring alignment over
+/// distance.
+pub fn neighbor(
+    active: WindowId,
+    areas: &[(WindowId, Rect)],
+    direction: WindowDirection,
+) -> Option<WindowId> {
+    let active_id = active;
+    let active = areas
+        .iter()
+        .find(|(id, _)| *id == active_id)
+        .map(|(_, area)| *area)?;
+    let active_left = u32::from(active.x);
+    let active_top = u32::from(active.y);
+    let active_right = active_left + u32::from(active.width);
+    let active_bottom = active_top + u32::from(active.height);
+
+    let mut best: Option<(u32, WindowId)> = None;
+    for (id, area) in areas {
+        if *id == active_id {
+            continue;
+        }
+        let left = u32::from(area.x);
+        let top = u32::from(area.y);
+        let right = left + u32::from(area.width);
+        let bottom = top + u32::from(area.height);
+        let (in_direction, primary, perpendicular) = match direction {
+            WindowDirection::Right if left >= active_right => (
+                true,
+                left - active_right,
+                interval_gap(top, bottom, active_top, active_bottom),
+            ),
+            WindowDirection::Left if right <= active_left => (
+                true,
+                active_left - right,
+                interval_gap(top, bottom, active_top, active_bottom),
+            ),
+            WindowDirection::Down if top >= active_bottom => (
+                true,
+                top - active_bottom,
+                interval_gap(left, right, active_left, active_right),
+            ),
+            WindowDirection::Up if bottom <= active_top => (
+                true,
+                active_top - bottom,
+                interval_gap(left, right, active_left, active_right),
+            ),
+            _ => (false, 0, 0),
+        };
+        if !in_direction {
+            continue;
+        }
+        let score = primary + perpendicular * 2;
+        if best.is_none_or(|(best_score, _)| score < best_score) {
+            best = Some((score, *id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Split side-by-side when the screen is wider than it is tall.
+pub fn sensible_split_axis(columns: usize, rows: usize) -> SplitAxis {
+    if columns > rows {
+        SplitAxis::Right
+    } else {
+        SplitAxis::Below
     }
 }
 
@@ -215,6 +360,93 @@ mod tests {
         assert_eq!(ids, vec![1, 2]);
         let tree = remove_leaf(tree, 2).unwrap();
         assert!(matches!(tree, WindowTree::Leaf(1)));
+    }
+
+    #[test]
+    fn display_number_maps_the_tenth_window_to_zero() {
+        assert_eq!(display_number(0), Some(1));
+        assert_eq!(display_number(8), Some(9));
+        assert_eq!(display_number(9), Some(0));
+        assert_eq!(display_number(10), None);
+    }
+
+    #[test]
+    fn neighbor_finds_windows_in_each_direction() {
+        let areas = vec![
+            (1, Rect::new(0, 0, 10, 10)),
+            (2, Rect::new(11, 0, 10, 10)),
+            (3, Rect::new(0, 11, 10, 10)),
+        ];
+        assert_eq!(neighbor(1, &areas, WindowDirection::Right), Some(2));
+        assert_eq!(neighbor(1, &areas, WindowDirection::Down), Some(3));
+        assert_eq!(neighbor(1, &areas, WindowDirection::Left), None);
+        assert_eq!(neighbor(1, &areas, WindowDirection::Up), None);
+    }
+
+    #[test]
+    fn divider_drag_clamps_and_resizes() {
+        let mut tree = WindowTree::Split {
+            axis: SplitAxis::Right,
+            first_weight: 1,
+            second_weight: 1,
+            first: Box::new(WindowTree::Leaf(1)),
+            second: Box::new(WindowTree::Leaf(2)),
+        };
+        let drag = DividerDrag {
+            axis: SplitAxis::Right,
+            container: Rect::new(0, 0, 21, 10),
+            path: Vec::new(),
+        };
+        assert!(drag.resize(&mut tree, 6, 0));
+        let WindowTree::Split {
+            first_weight,
+            second_weight,
+            ..
+        } = tree
+        else {
+            panic!("expected split");
+        };
+        assert_eq!((first_weight, second_weight), (6, 14));
+
+        let mut stacked = WindowTree::Split {
+            axis: SplitAxis::Below,
+            first_weight: 1,
+            second_weight: 1,
+            first: Box::new(WindowTree::Leaf(1)),
+            second: Box::new(WindowTree::Leaf(2)),
+        };
+        let drag = DividerDrag {
+            axis: SplitAxis::Below,
+            container: Rect::new(0, 0, 10, 11),
+            path: Vec::new(),
+        };
+        assert!(drag.resize(&mut stacked, 0, 4));
+        let WindowTree::Split {
+            first_weight,
+            second_weight,
+            ..
+        } = stacked
+        else {
+            panic!("expected split");
+        };
+        assert_eq!((first_weight, second_weight), (5, 6));
+    }
+
+    #[test]
+    fn divider_drag_rejects_containers_that_are_too_small() {
+        let mut tree = WindowTree::Leaf(1);
+        let drag = DividerDrag {
+            axis: SplitAxis::Right,
+            container: Rect::new(0, 0, 2, 1),
+            path: Vec::new(),
+        };
+        assert!(!drag.resize(&mut tree, 1, 0));
+        let drag = DividerDrag {
+            axis: SplitAxis::Below,
+            container: Rect::new(0, 0, 1, 3),
+            path: Vec::new(),
+        };
+        assert!(!drag.resize(&mut tree, 0, 1));
     }
 
     #[test]

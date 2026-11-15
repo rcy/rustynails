@@ -164,7 +164,7 @@ impl emacs::registry::Named for Chan {
 }
 
 pub struct CricrKillData {
-    replacement: Option<usize>,
+    replacements: Vec<(WindowId, Option<WindowHistoryEntry>)>,
 }
 
 impl emacs::registry::BufferHost for App {
@@ -245,23 +245,27 @@ impl emacs::registry::BufferHost for App {
                 self.save_history_buffer(&dir, idx);
             }
         }
-        Ok(CricrKillData {
-            replacement: emacs::registry::replacement_after_kill(&self.buffers, self.previous, idx),
-        })
+        self.save_active_view();
+        // Choose every window's replacement from its own history before the
+        // buffer indices shift.
+        let replacements = self
+            .windows
+            .iter()
+            .filter(|window| window.buffer == idx)
+            .map(|window| {
+                let entry = window
+                    .prev_buffers
+                    .iter()
+                    .find(|entry| entry.buffer != idx && entry.buffer < self.buffers.len())
+                    .copied();
+                (window.id, entry)
+            })
+            .collect();
+        Ok(CricrKillData { replacements })
     }
 
     fn set_message(&mut self, message: String) {
         self.message = Some(message);
-    }
-
-    fn before_remove(&mut self, idx: usize, data: &Self::KillData) {
-        if self.current == idx {
-            if let Some(replacement) = data.replacement {
-                // Use the normal switch path so the replacement's visit order
-                // and point behave exactly as if the user had selected it.
-                self.switch_to(replacement);
-            }
-        }
     }
 
     fn remove_entry(&mut self, idx: usize) {
@@ -269,7 +273,7 @@ impl emacs::registry::BufferHost for App {
         self.drawn_buffer = None;
     }
 
-    fn after_remove(&mut self, idx: usize, _data: Self::KillData) {
+    fn after_remove(&mut self, idx: usize, data: Self::KillData) {
         for window in &mut self.windows {
             if let Some(buffer) = emacs::registry::index_after_removing(window.buffer, idx) {
                 window.buffer = buffer;
@@ -281,16 +285,61 @@ impl emacs::registry::BufferHost for App {
                 }
             }
         }
-        if self.current > idx {
-            self.current -= 1;
-        } else if self.current == idx {
-            self.current = idx.min(self.buffers.len().saturating_sub(1));
+        let fallback = idx.min(self.buffers.len().saturating_sub(1));
+        let fallback_view = capture_view(&self.buffers[fallback].buffer);
+        let mut active_replacement = None;
+        for (id, entry) in data.replacements {
+            let (buffer, view) = match entry {
+                Some(entry) => (
+                    emacs::registry::index_after_removing(entry.buffer, idx).unwrap_or(fallback),
+                    entry.view,
+                ),
+                None => (fallback, fallback_view),
+            };
+            if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+                window.buffer = buffer;
+                window.view = view;
+            }
+            if id == self.active_window {
+                active_replacement = Some((buffer, view));
+            }
         }
-        self.previous = match emacs::registry::index_after_removing(self.previous, idx) {
-            Some(previous) if previous != self.current => previous,
-            _ => emacs::registry::most_recent_excluding(&self.buffers, self.current)
-                .unwrap_or(self.current),
-        };
+        if let Some((buffer, view)) = active_replacement {
+            self.current = buffer;
+            restore_view(&mut self.buffers[buffer].buffer, view);
+            self.buffers[buffer].unread = 0;
+            self.buffers[buffer].mentioned = false;
+            self.next_active_origin = None;
+            self.visit_seq += 1;
+            self.buffers[buffer].last_visited = self.visit_seq;
+        } else if let Some(buffer) = emacs::registry::index_after_removing(self.current, idx) {
+            self.current = buffer;
+        } else {
+            self.current = fallback;
+        }
+        if let Some(window) = self
+            .windows
+            .iter_mut()
+            .find(|window| window.id == self.active_window)
+        {
+            window.buffer = self.current;
+        }
+        self.previous =
+            emacs::registry::index_after_removing(self.previous, idx).unwrap_or(fallback);
+        if self.previous == self.current {
+            let history_previous = self
+                .windows
+                .iter()
+                .find(|window| window.id == self.active_window)
+                .and_then(|window| {
+                    window
+                        .prev_buffers
+                        .iter()
+                        .find(|entry| entry.buffer != self.current)
+                        .map(|entry| entry.buffer)
+                });
+            self.previous = history_previous.unwrap_or(fallback);
+        }
     }
 }
 
@@ -6523,6 +6572,34 @@ mod tests {
         assert_ne!(app.active_window, first);
         assert_eq!(app.windows.len(), 2);
         assert!(original < app.buffers.len());
+    }
+
+    #[test]
+    fn killing_a_buffer_repairs_each_window_from_its_history() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let b = app.new_buffer(0, "#b".to_string(), Kind::Channel);
+        let c = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(b);
+        app.switch_to(a);
+        let first = app.active_window;
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        let second = app.active_window;
+        app.switch_to(c);
+        app.switch_to(a);
+        assert_eq!(app.window(first).unwrap().buffer, a);
+        assert_eq!(app.window(second).unwrap().buffer, a);
+
+        app.kill_buffer(a);
+
+        assert_eq!(app.buffers[app.window(first).unwrap().buffer].target, "#b");
+        assert_eq!(app.buffers[app.window(second).unwrap().buffer].target, "#c");
+        assert_eq!(app.current().target, "#c");
     }
 
     #[test]

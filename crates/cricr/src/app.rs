@@ -1836,8 +1836,7 @@ impl App {
 
     /// Transpose the characters around the cursor (`C-t`).
     fn prompt_transpose_chars(&mut self) {
-        let changed =
-            self.prompt_edit(|input, cursor| emacs::prompt::transpose_chars(input, cursor));
+        let changed = self.prompt_edit(emacs::prompt::transpose_chars);
         if changed == Some(true) {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
@@ -1846,8 +1845,7 @@ impl App {
 
     /// Transpose the words around the cursor (`M-t`).
     fn prompt_transpose_words(&mut self) {
-        let changed =
-            self.prompt_edit(|input, cursor| emacs::prompt::transpose_words(input, cursor));
+        let changed = self.prompt_edit(emacs::prompt::transpose_words);
         if changed == Some(true) {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
@@ -2416,13 +2414,38 @@ impl App {
         // A pending numeric argument (Emacs universal argument), default 1.
         let arg = self.numeric_arg;
         let n = self.take_arg();
+        // `C-n` on the last line reports the end of the buffer.
+        if matches!(action, NextLine | PrevLine) {
+            self.move_lines(if action == NextLine { n } else { -n });
+            return;
+        }
+        match emacs::edit::perform(action, n, &mut self.current_mut().buffer) {
+            emacs::edit::EditOutcome::Handled | emacs::edit::EditOutcome::ReadOnly => return,
+            emacs::edit::EditOutcome::Kill(text) => {
+                self.kill_new(&text, prev == LastCommand::Kill);
+                self.last_command = LastCommand::Kill;
+                return;
+            }
+            emacs::edit::EditOutcome::Undo(done) => {
+                self.message = Some(if done {
+                    "Undo".to_string()
+                } else {
+                    "No further undo information".to_string()
+                });
+                return;
+            }
+            emacs::edit::EditOutcome::Redo(done) => {
+                self.message = Some(if done {
+                    "Redo".to_string()
+                } else {
+                    "No undone changes to redo".to_string()
+                });
+                return;
+            }
+            emacs::edit::EditOutcome::Unhandled => {}
+        }
         match action {
             None => {}
-            SelfInsert(c) => {
-                for _ in 0..n.max(0) {
-                    self.current_mut().buffer.insert_char(c);
-                }
-            }
             Open => {
                 if self.current().buffer.is_irc() && !self.current().buffer.editable() {
                     // RET on a URL opens it; elsewhere in the scrollback it
@@ -2442,46 +2465,12 @@ impl App {
                     self.submit_input();
                 }
             }
-            ForwardChar => self.move_chars(n),
-            BackwardChar => self.move_chars(-n),
-            NextLine => self.move_lines(n),
-            PrevLine => self.move_lines(-n),
-            BeginningOfLine => self.current_mut().buffer.beginning_of_line(),
-            EndOfLine => self.current_mut().buffer.end_of_line(),
-            ForwardWord => self.move_words(n),
-            BackwardWord => self.move_words(-n),
-            UpcaseWord => self.case_words(n, true),
-            DowncaseWord => self.case_words(n, false),
-            CapitalizeWord => self.capitalize_words(n),
-            TransposeChars => self.current_mut().buffer.transpose_chars(),
-            TransposeWords => self.current_mut().buffer.transpose_words(),
             DabbrevExpand => self.dabbrev_expand(),
             DabbrevComplete => self.dabbrev_complete(),
-            BeginningOfBuffer => self.current_mut().buffer.beginning_of_buffer(),
-            EndOfBuffer => self.current_mut().buffer.end_of_buffer(),
             PageUp => self.page_up(),
             PageDown => self.page_down(),
             Recenter => self.recenter(arg),
             OpenLine => {}
-            DeleteBackward => self.delete_chars(-n),
-            DeleteForward => self.delete_chars(n),
-            Undo => self.undo(),
-            Redo => self.redo(),
-            BackwardKillWord => {
-                let killed = self.current_mut().buffer.backward_kill_word();
-                self.kill_new(&killed, prev == LastCommand::Kill);
-                self.last_command = LastCommand::Kill;
-            }
-            KillWord => {
-                let killed = self.current_mut().buffer.kill_word();
-                self.kill_new(&killed, prev == LastCommand::Kill);
-                self.last_command = LastCommand::Kill;
-            }
-            KillLine => {
-                let killed = self.current_mut().buffer.kill_line();
-                self.kill_new(&killed, prev == LastCommand::Kill);
-                self.last_command = LastCommand::Kill;
-            }
             SetMark => {
                 self.current_mut().buffer.set_mark();
                 self.message = Some("Mark set".to_string());
@@ -2509,17 +2498,7 @@ impl App {
                 self.current_mut().buffer.clear_mark();
                 self.message = Some("Quit".to_string());
             }
-        }
-    }
-
-    /// Move point by `n` characters (negative moves backward).
-    fn move_chars(&mut self, n: i32) {
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.forward_char();
-            } else {
-                self.current_mut().buffer.backward_char();
-            }
+            _ => {}
         }
     }
 
@@ -2534,40 +2513,6 @@ impl App {
                 }
             } else {
                 self.current_mut().buffer.prev_line();
-            }
-        }
-    }
-
-    /// Move point by `n` words (negative moves backward).
-    fn move_words(&mut self, n: i32) {
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.forward_word();
-            } else {
-                self.current_mut().buffer.backward_word();
-            }
-        }
-    }
-
-    /// Change the case of `n` words (negative affects words before point).
-    fn case_words(&mut self, n: i32, up: bool) {
-        for _ in 0..n.abs() {
-            match (n >= 0, up) {
-                (true, true) => self.current_mut().buffer.upcase_word(),
-                (true, false) => self.current_mut().buffer.downcase_word(),
-                (false, true) => self.current_mut().buffer.backward_upcase_word(),
-                (false, false) => self.current_mut().buffer.backward_downcase_word(),
-            }
-        }
-    }
-
-    /// Capitalize `n` words (negative affects words before point).
-    fn capitalize_words(&mut self, n: i32) {
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.capitalize_word();
-            } else {
-                self.current_mut().buffer.backward_capitalize_word();
             }
         }
     }
@@ -2746,35 +2691,6 @@ impl App {
     }
 
     /// Delete `n` characters (negative deletes backward).
-    fn delete_chars(&mut self, n: i32) {
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.delete_forward();
-            } else {
-                self.current_mut().buffer.delete_backward();
-            }
-        }
-    }
-
-    /// `C-_` / `C--`: undo the last edit to the input line. Incoming
-    /// scrollback does not clear the undo history.
-    fn undo(&mut self) {
-        if self.current_mut().buffer.undo() {
-            self.message = Some("Undo".to_string());
-        } else {
-            self.message = Some("No further undo information".to_string());
-        }
-    }
-
-    /// `C-M-_` / `C-?`: redo the last undone input-line edit.
-    fn redo(&mut self) {
-        if self.current_mut().buffer.redo() {
-            self.message = Some("Redo".to_string());
-        } else {
-            self.message = Some("No undone changes to redo".to_string());
-        }
-    }
-
     /// A screenful minus two lines, like Emacs `next-screen-context-lines`.
     fn page_lines(&self) -> usize {
         self.viewport_rows.saturating_sub(2).max(1)

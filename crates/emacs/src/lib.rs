@@ -6,6 +6,7 @@
 pub mod arg;
 pub mod buffer;
 pub mod clipboard;
+pub mod edit;
 pub mod input;
 pub mod isearch;
 pub mod keymap;

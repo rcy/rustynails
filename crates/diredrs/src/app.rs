@@ -5680,15 +5680,42 @@ impl App {
         // matching `set-mark-command`'s raw universal-argument case.
         let mark_set_unconditionally =
             arg.is_some_and(|arg| !arg.digits && arg.sign > 0 && arg.magnitude > 4);
+        if matches!(action, NextLine | PrevLine) {
+            if self.current().kind == Kind::Dired && !self.wdired_active() {
+                let delta = if action == NextLine { 1 } else { -1 };
+                self.dired_move(delta, n.unsigned_abs() as i32);
+            } else {
+                self.move_lines(if action == NextLine { n } else { -n });
+            }
+            return;
+        }
+        if matches!(action, Undo | Redo) {
+            self.message = Some(
+                if action == Undo {
+                    "Undo is not available"
+                } else {
+                    "Redo is not available"
+                }
+                .to_string(),
+            );
+            return;
+        }
+        match emacs::edit::perform(action, n, &mut self.current_mut().buffer) {
+            emacs::edit::EditOutcome::Handled => return,
+            emacs::edit::EditOutcome::ReadOnly => {
+                self.message = Some("Text is read-only".to_string());
+                return;
+            }
+            emacs::edit::EditOutcome::Kill(text) => {
+                self.kill_new(&text, prev == LastCommand::Kill);
+                self.last_command = LastCommand::Kill;
+                return;
+            }
+            emacs::edit::EditOutcome::Undo(_) | emacs::edit::EditOutcome::Redo(_) => return,
+            emacs::edit::EditOutcome::Unhandled => {}
+        }
         match action {
             None => {}
-            SelfInsert(c) => {
-                if self.check_editable() {
-                    for _ in 0..n.max(0) {
-                        self.current_mut().buffer.insert_char(c);
-                    }
-                }
-            }
             Open => {
                 if self.current().kind == Kind::Dired {
                     for _ in 0..n.unsigned_abs().max(1) {
@@ -5708,73 +5735,13 @@ impl App {
                     }
                 }
             }
-            ForwardChar => self.move_chars(n),
-            BackwardChar => self.move_chars(-n),
-            NextLine => {
-                if self.current().kind == Kind::Dired && !self.wdired_active() {
-                    self.dired_move(1, n.unsigned_abs() as i32);
-                } else {
-                    self.move_lines(n);
-                }
-            }
-            PrevLine => {
-                if self.current().kind == Kind::Dired && !self.wdired_active() {
-                    self.dired_move(-1, n.unsigned_abs() as i32);
-                } else {
-                    self.move_lines(-n);
-                }
-            }
-            BeginningOfLine => self.current_mut().buffer.beginning_of_line(),
-            EndOfLine => self.current_mut().buffer.end_of_line(),
-            ForwardWord => self.move_words(n),
-            BackwardWord => self.move_words(-n),
-            UpcaseWord => self.case_words(n, true),
-            DowncaseWord => self.case_words(n, false),
-            CapitalizeWord => self.capitalize_words(n),
-            TransposeChars => self.current_mut().buffer.transpose_chars(),
-            TransposeWords => self.current_mut().buffer.transpose_words(),
             DabbrevExpand => self.dabbrev_expand(),
             DabbrevComplete => {
                 self.message = Some("Dabbrev completion is not available".to_string())
             }
-            BeginningOfBuffer => self.current_mut().buffer.beginning_of_buffer(),
-            EndOfBuffer => self.current_mut().buffer.end_of_buffer(),
             PageUp => self.page_up(),
             PageDown => self.page_down(),
             Recenter => self.recenter(arg),
-            Undo => self.message = Some("Undo is not available".to_string()),
-            Redo => self.message = Some("Redo is not available".to_string()),
-            DeleteBackward => {
-                if self.check_editable() {
-                    self.delete_chars(-n);
-                }
-            }
-            DeleteForward => {
-                if self.check_editable() {
-                    self.delete_chars(n);
-                }
-            }
-            BackwardKillWord => {
-                if self.check_editable() {
-                    let killed = self.current_mut().buffer.backward_kill_word();
-                    self.kill_new(&killed, prev == LastCommand::Kill);
-                    self.last_command = LastCommand::Kill;
-                }
-            }
-            KillWord => {
-                if self.check_editable() {
-                    let killed = self.current_mut().buffer.kill_word();
-                    self.kill_new(&killed, prev == LastCommand::Kill);
-                    self.last_command = LastCommand::Kill;
-                }
-            }
-            KillLine => {
-                if self.check_editable() {
-                    let killed = self.current_mut().buffer.kill_line();
-                    self.kill_new(&killed, prev == LastCommand::Kill);
-                    self.last_command = LastCommand::Kill;
-                }
-            }
             SetMark => {
                 if mark_prefix && !mark_set_unconditionally {
                     if let Some(at_mark) = self.current_mut().buffer.pop_to_mark() {
@@ -5808,6 +5775,7 @@ impl App {
                 self.current_mut().buffer.clear_mark();
                 self.message = Option::None;
             }
+            _ => {}
         }
     }
 
@@ -5821,16 +5789,6 @@ impl App {
         }
     }
 
-    fn move_chars(&mut self, n: i32) {
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.forward_char();
-            } else {
-                self.current_mut().buffer.backward_char();
-            }
-        }
-    }
-
     fn move_lines(&mut self, n: i32) {
         for _ in 0..n.abs() {
             if n >= 0 {
@@ -5841,29 +5799,6 @@ impl App {
                 }
             } else {
                 self.current_mut().buffer.prev_line();
-            }
-        }
-    }
-
-    fn move_words(&mut self, n: i32) {
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.forward_word();
-            } else {
-                self.current_mut().buffer.backward_word();
-            }
-        }
-    }
-
-    fn capitalize_words(&mut self, n: i32) {
-        if !self.check_editable() {
-            return;
-        }
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.capitalize_word();
-            } else {
-                self.current_mut().buffer.backward_capitalize_word();
             }
         }
     }
@@ -5886,30 +5821,6 @@ impl App {
         self.current_mut()
             .buffer
             .set_view_top(row.saturating_sub(line), 0);
-    }
-
-    fn case_words(&mut self, n: i32, up: bool) {
-        if !self.check_editable() {
-            return;
-        }
-        for _ in 0..n.abs() {
-            match (n >= 0, up) {
-                (true, true) => self.current_mut().buffer.upcase_word(),
-                (true, false) => self.current_mut().buffer.downcase_word(),
-                (false, true) => self.current_mut().buffer.backward_upcase_word(),
-                (false, false) => self.current_mut().buffer.backward_downcase_word(),
-            }
-        }
-    }
-
-    fn delete_chars(&mut self, n: i32) {
-        for _ in 0..n.abs() {
-            if n >= 0 {
-                self.current_mut().buffer.delete_forward();
-            } else {
-                self.current_mut().buffer.delete_backward();
-            }
-        }
     }
 
     fn page_lines(&self) -> usize {

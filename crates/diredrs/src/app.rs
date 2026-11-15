@@ -10,7 +10,6 @@ use crossterm::event::{self, Event as TermEvent, KeyEvent, KeyEventKind};
 use ratatui::backend::Backend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
-use unicode_width::UnicodeWidthStr;
 
 use crate::buffer::{Buffer, Color, Line, Pos, Style};
 use crate::buffer_menu::{BufferMenu, BufferMenuEntry, MenuMark};
@@ -2960,52 +2959,13 @@ impl App {
     /// first. `Terminal::draw` leaves the current buffer empty after its
     /// buffer swap, so swapping again immediately before drawing is safe.
     fn repaint_for_buffer_switch<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> bool {
-        if self.drawn_buffer != Some(self.current) {
-            terminal.swap_buffers();
-            self.drawn_buffer = Some(self.current);
-            return true;
-        }
-        false
+        emacs::terminal::repaint_for_buffer_switch(terminal, &mut self.drawn_buffer, self.current)
     }
 
-    /// Draw one frame, repairing cells a normal diff cannot see. After
-    /// [`Self::repaint_for_buffer_switch`] resets ratatui's previous buffer,
-    /// non-blank cells are emitted by the diff, but blank cells already match
-    /// the reset buffer and are skipped. Write those blanks directly so the
-    /// whole frame is refreshed without first clearing the screen.
     fn render_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
         let full_repaint = self.repaint_for_buffer_switch(terminal);
-        let buffer = {
-            let frame = terminal.draw(|frame| ui::draw(frame, self))?;
-            full_repaint.then(|| frame.buffer.clone())
-        };
-        if let Some(buffer) = buffer {
-            let backend = terminal.backend_mut();
-            Self::paint_missing_blank_cells(backend, &buffer)?;
-            backend.flush()?;
-        }
+        emacs::terminal::render_frame(terminal, full_repaint, |frame| ui::draw(frame, self))?;
         Ok(())
-    }
-
-    fn paint_missing_blank_cells<B: Backend>(
-        backend: &mut B,
-        buffer: &ratatui::buffer::Buffer,
-    ) -> std::io::Result<()> {
-        let width = buffer.area.width as usize;
-        if width == 0 {
-            return Ok(());
-        }
-        let mut updates = Vec::new();
-        let mut to_skip = 0usize;
-        for (i, cell) in buffer.content().iter().enumerate() {
-            if to_skip == 0 && !cell.skip && *cell == ratatui::buffer::Cell::EMPTY {
-                let x = buffer.area.x + (i % width) as u16;
-                let y = buffer.area.y + (i / width) as u16;
-                updates.push((x, y, cell));
-            }
-            to_skip = cell.symbol().width().saturating_sub(1);
-        }
-        backend.draw(updates.into_iter())
     }
 
     pub fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {

@@ -3813,6 +3813,10 @@ impl App {
 
     // ---- loop --------------------------------------------------------------
 
+    fn repaint_for_buffer_switch<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> bool {
+        emacs::terminal::repaint_for_buffer_switch(terminal, &mut self.drawn_buffer, self.current)
+    }
+
     pub async fn run<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -3833,8 +3837,11 @@ impl App {
                 self.viewport_rows = (size.height as usize).saturating_sub(1 + minibuffer as usize);
             }
             self.ensure_scroll_visible();
+            let full_repaint = self.repaint_for_buffer_switch(terminal);
             let mut viewport = None;
-            terminal.draw(|frame| viewport = crate::ui::draw(frame, self))?;
+            emacs::terminal::render_frame(terminal, full_repaint, |frame| {
+                viewport = crate::ui::draw(frame, self);
+            })?;
             self.viewport = viewport;
             self.sync_title();
             if self.should_quit {
@@ -6755,6 +6762,20 @@ mod tests {
             })
             .unwrap();
         assert_eq!(app.window_areas, before);
+    }
+
+    #[test]
+    fn switching_buffers_forces_one_full_repaint() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        assert!(app.repaint_for_buffer_switch(&mut terminal));
+        assert!(!app.repaint_for_buffer_switch(&mut terminal));
+
+        let other = app.new_buffer(0, "#other".to_string(), Kind::Channel);
+        app.switch_to(other);
+        assert!(app.repaint_for_buffer_switch(&mut terminal));
     }
 
     fn mouse(app: &mut App, kind: crossterm::event::MouseEventKind, column: u16, row: u16) {

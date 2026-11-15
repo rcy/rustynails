@@ -267,12 +267,7 @@ pub fn exchange_point_and_mark(cursor: &mut usize, mark: &mut Option<usize>) -> 
 }
 
 /// Replace `[start, end)` with `text`, returning the inserted range.
-pub fn replace_range(
-    input: &mut String,
-    start: usize,
-    end: usize,
-    text: &str,
-) -> (usize, usize) {
+pub fn replace_range(input: &mut String, start: usize, end: usize, text: &str) -> (usize, usize) {
     let from = char_to_byte(input, start);
     let to = char_to_byte(input, end);
     input.replace_range(from..to, text);

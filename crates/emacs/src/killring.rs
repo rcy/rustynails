@@ -57,6 +57,10 @@ impl KillRing {
         self.ring.get(self.index).cloned()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.ring.is_empty()
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.ring.len()

@@ -49,6 +49,7 @@ impl History {
     }
 
     /// Move to the next entry, restoring the draft after the newest entry.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<String> {
         let i = self.index?;
         if i + 1 < self.items.len() {

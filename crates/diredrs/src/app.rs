@@ -20,16 +20,16 @@ use crate::dired::{Dired, Mark, SortKey};
 use crate::file;
 use crate::hexl;
 use crate::message_log::MessageLog;
-use emacs::arg::ArgState;
-use emacs::keymap::{self, Action};
 use crate::paste;
-use emacs::input::History;
-use emacs::killring::KillRing;
-use emacs::search::{Search, SearchDirection};
 use crate::shell;
 use crate::syntax;
-use emacs::theme::Theme;
 use crate::ui;
+use emacs::arg::ArgState;
+use emacs::input::History;
+use emacs::keymap::{self, Action};
+use emacs::killring::KillRing;
+use emacs::search::{Search, SearchDirection};
+use emacs::theme::Theme;
 
 /// What kind of content a buffer holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4731,8 +4731,8 @@ impl App {
 
     fn prompt_kill_region(&mut self, prev: LastCommand) {
         let mut mark = self.prompt_mark;
-        let killed = self
-            .prompt_edit(|input, cursor| emacs::prompt::kill_region(input, cursor, &mut mark));
+        let killed =
+            self.prompt_edit(|input, cursor| emacs::prompt::kill_region(input, cursor, &mut mark));
         self.prompt_mark = mark;
         if let Some(Some(killed)) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
@@ -4853,9 +4853,8 @@ impl App {
 
     fn prompt_delete_backward(&mut self) {
         let mut mark = self.prompt_mark;
-        let removed = self.prompt_edit(|input, cursor| {
-            emacs::prompt::delete_backward(input, cursor, &mut mark)
-        });
+        let removed = self
+            .prompt_edit(|input, cursor| emacs::prompt::delete_backward(input, cursor, &mut mark));
         self.prompt_mark = mark;
         if removed.flatten().is_some() {
             self.prompt_reset_selection();
@@ -4864,9 +4863,8 @@ impl App {
 
     fn prompt_delete_forward(&mut self) {
         let mut mark = self.prompt_mark;
-        let removed = self.prompt_edit(|input, cursor| {
-            emacs::prompt::delete_forward(input, cursor, &mut mark)
-        });
+        let removed = self
+            .prompt_edit(|input, cursor| emacs::prompt::delete_forward(input, cursor, &mut mark));
         self.prompt_mark = mark;
         if removed.flatten().is_some() {
             self.prompt_reset_selection();
@@ -4874,8 +4872,7 @@ impl App {
     }
 
     fn prompt_transpose_chars(&mut self) {
-        let changed =
-            self.prompt_edit(|input, cursor| emacs::prompt::transpose_chars(input, cursor));
+        let changed = self.prompt_edit(emacs::prompt::transpose_chars);
         if changed == Some(true) {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
@@ -4883,8 +4880,7 @@ impl App {
     }
 
     fn prompt_transpose_words(&mut self) {
-        let changed =
-            self.prompt_edit(|input, cursor| emacs::prompt::transpose_words(input, cursor));
+        let changed = self.prompt_edit(emacs::prompt::transpose_words);
         if changed == Some(true) {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
@@ -4914,8 +4910,8 @@ impl App {
 
     fn prompt_kill_word(&mut self, prev: LastCommand) {
         let mut mark = self.prompt_mark;
-        let killed = self
-            .prompt_edit(|input, cursor| emacs::prompt::kill_word(input, cursor, &mut mark));
+        let killed =
+            self.prompt_edit(|input, cursor| emacs::prompt::kill_word(input, cursor, &mut mark));
         self.prompt_mark = mark;
         if let Some(Some(text)) = killed {
             self.kill_new(&text, prev == LastCommand::Kill);
@@ -4926,9 +4922,8 @@ impl App {
 
     fn prompt_case_word(&mut self, up: bool) {
         let mut mark = self.prompt_mark;
-        let changed = self.prompt_edit(|input, cursor| {
-            emacs::prompt::case_word(input, cursor, &mut mark, up)
-        });
+        let changed = self
+            .prompt_edit(|input, cursor| emacs::prompt::case_word(input, cursor, &mut mark, up));
         self.prompt_mark = mark;
         if changed.flatten().is_some() {
             self.prompt_reset_selection();
@@ -4950,8 +4945,8 @@ impl App {
 
     fn prompt_kill_line(&mut self, prev: LastCommand) {
         let mut mark = self.prompt_mark;
-        let killed = self
-            .prompt_edit(|input, cursor| emacs::prompt::kill_line(input, cursor, &mut mark));
+        let killed =
+            self.prompt_edit(|input, cursor| emacs::prompt::kill_line(input, cursor, &mut mark));
         self.prompt_mark = mark;
         if let Some(Some(killed)) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
@@ -5758,7 +5753,9 @@ impl App {
             TransposeChars => self.current_mut().buffer.transpose_chars(),
             TransposeWords => self.current_mut().buffer.transpose_words(),
             DabbrevExpand => self.dabbrev_expand(),
-            DabbrevComplete => self.message = Some("Dabbrev completion is not available".to_string()),
+            DabbrevComplete => {
+                self.message = Some("Dabbrev completion is not available".to_string())
+            }
             BeginningOfBuffer => self.current_mut().buffer.beginning_of_buffer(),
             EndOfBuffer => self.current_mut().buffer.end_of_buffer(),
             PageUp => self.page_up(),

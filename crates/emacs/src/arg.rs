@@ -138,7 +138,14 @@ mod tests {
             key(KeyCode::Char('u'), KeyModifiers::CONTROL),
             true
         ));
-        assert_eq!(arg, Some(ArgState { magnitude: 4, sign: 1, digits: false }));
+        assert_eq!(
+            arg,
+            Some(ArgState {
+                magnitude: 4,
+                sign: 1,
+                digits: false
+            })
+        );
         handle_key(
             &mut arg,
             key(KeyCode::Char('u'), KeyModifiers::CONTROL),
@@ -150,17 +157,16 @@ mod tests {
     #[test]
     fn meta_digits_build_a_number() {
         let mut arg = None;
-        handle_key(
-            &mut arg,
-            key(KeyCode::Char('3'), KeyModifiers::ALT),
-            false,
+        handle_key(&mut arg, key(KeyCode::Char('3'), KeyModifiers::ALT), false);
+        handle_key(&mut arg, key(KeyCode::Char('2'), KeyModifiers::NONE), false);
+        assert_eq!(
+            arg,
+            Some(ArgState {
+                magnitude: 32,
+                sign: 1,
+                digits: true
+            })
         );
-        handle_key(
-            &mut arg,
-            key(KeyCode::Char('2'), KeyModifiers::NONE),
-            false,
-        );
-        assert_eq!(arg, Some(ArgState { magnitude: 32, sign: 1, digits: true }));
         assert_eq!(take(&mut arg), 32);
         assert_eq!(take(&mut arg), 1);
     }
@@ -168,17 +174,9 @@ mod tests {
     #[test]
     fn meta_minus_flips_the_sign() {
         let mut arg = None;
-        handle_key(
-            &mut arg,
-            key(KeyCode::Char('-'), KeyModifiers::ALT),
-            false,
-        );
+        handle_key(&mut arg, key(KeyCode::Char('-'), KeyModifiers::ALT), false);
         assert_eq!(arg.unwrap().value(), -1);
-        handle_key(
-            &mut arg,
-            key(KeyCode::Char('-'), KeyModifiers::NONE),
-            false,
-        );
+        handle_key(&mut arg, key(KeyCode::Char('-'), KeyModifiers::NONE), false);
         assert_eq!(arg.unwrap().value(), 1);
     }
 }

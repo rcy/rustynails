@@ -7,8 +7,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Prompt, Viewport};
-use crate::buffer::{Color, Pos, Style};
-use emacs::search::{Search, SearchDirection};
+use crate::buffer::Style;
+use emacs::search::SearchDirection;
 use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
@@ -167,7 +167,6 @@ fn draw_buffer(frame: &mut Frame, app: &App, area: Rect) -> Option<Viewport> {
     })
 }
 
-
 fn draw_mode_line(frame: &mut Frame, app: &App, area: Rect) {
     let line = app.current().buffer.point().row + 1;
     let base = RStyle::default().add_modifier(Modifier::REVERSED);
@@ -197,7 +196,6 @@ fn draw_mode_line(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(Paragraph::new(RLine::from(spans)).style(base), area);
 }
-
 
 fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
     if let Some((prompt, cursor, candidates, selected)) = app.prompt_view() {
@@ -243,10 +241,11 @@ fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(text), area);
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::{Color, Pos};
+    use emacs::search::Search;
 
     #[test]
     fn wraps_cells_without_losing_characters() {

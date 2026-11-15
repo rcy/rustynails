@@ -7,8 +7,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Divider, Prompt, SplitAxis, WindowId, WindowTree, WindowView};
-use crate::buffer::{Color, Pos, Style};
-use emacs::search::{Search, SearchDirection};
+use crate::buffer::Style;
+use emacs::search::SearchDirection;
 use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -273,7 +273,6 @@ fn draw_buffer(
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
-
 fn draw_mode_line(
     frame: &mut Frame,
     app: &App,
@@ -340,11 +339,11 @@ fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(text), area);
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::Line;
+    use crate::buffer::{Color, Line, Pos};
+    use emacs::search::Search;
 
     #[test]
     fn control_chars_render_as_spaces() {

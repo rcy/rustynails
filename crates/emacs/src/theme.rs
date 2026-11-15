@@ -111,7 +111,7 @@ impl Theme {
                 server: Style::rgb(0xff, 0x7f, 0x24), // chocolate1
                 server_prefix: Style::rgb(0xff, 0x7f, 0x24),
                 timestamp: Style::default(),
-                prompt: Style::rgb(0x00, 0xff, 0xff),           // cyan1
+                prompt: Style::rgb(0x00, 0xff, 0xff), // cyan1
                 nick_in_message: Style::rgb(0x00, 0xff, 0xff), // Cyan1
                 url: Style::default().bold(),
                 keyword: Style::default().reverse(),
@@ -177,7 +177,7 @@ fn dark_syntax() -> SyntaxFaces {
     SyntaxFaces {
         comment: Style::rgb(0xff, 0x7f, 0x24),          // chocolate1
         string: Style::rgb(0xff, 0xa0, 0x7a),           // LightSalmon
-        keyword: Style::rgb(0x00, 0xff, 0xff),           // Cyan1
+        keyword: Style::rgb(0x00, 0xff, 0xff),          // Cyan1
         builtin: Style::rgb(0xb0, 0xc4, 0xde),          // LightSteelBlue
         function: Style::rgb(0x87, 0xce, 0xfa),         // LightSkyBlue
         variable: Style::rgb(0xee, 0xdd, 0x82),         // LightGoldenrod

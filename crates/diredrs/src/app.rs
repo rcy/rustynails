@@ -114,73 +114,41 @@ struct DividerDrag {
     path: Vec<usize>,
 }
 
-/// The minibuffer prompt, if one is active.
+/// What an active minibuffer prompt is asking for.
 #[derive(Debug, Clone)]
-pub enum Prompt {
-    None,
+pub enum DiredPromptKind {
+    /// `C-x 4 b`: switch the buffer in the other window.
     SwitchBuffer {
-        input: String,
-        /// Cursor position within `input`, as a char index.
-        cursor: usize,
-        selected: usize,
-        /// `C-x 4 b`: switch the buffer in the other window.
         other_window: bool,
     },
-    KillBuffer {
-        input: String,
-        cursor: usize,
-        selected: usize,
-    },
+    KillBuffer,
     /// Find a file (`C-x C-f`) or open a Dired buffer (`C-x d`).
     FindFile {
-        input: String,
-        cursor: usize,
         /// `true` for `C-x d` (a directory listing), `false` for a file.
         dired: bool,
         /// `C-x 4 f` / `C-x 4 d`: show it in the other window.
         other_window: bool,
-        /// Highlighted completion candidate, moved with Up/Down. `None` means
-        /// the typed `input` is used as-is (the default).
-        selected: Option<usize>,
     },
     /// Read a destination for the marked files, or the file at point (`R`
     /// renames/moves; `C` copies when `copy` is true).
     Rename {
-        input: String,
-        cursor: usize,
-        /// Highlighted completion candidate (a path), moved with Up/Down.
-        selected: Option<usize>,
         copy: bool,
     },
     /// Read a file extension; every file ending in it is marked (`* .`).
-    MarkExtension {
-        input: String,
-        cursor: usize,
-    },
+    MarkExtension,
     /// Read a directory name to create (`+`).
-    CreateDirectory {
-        input: String,
-        cursor: usize,
-        /// Highlighted completion candidate (a path), moved with Up/Down.
-        selected: Option<usize>,
-    },
+    CreateDirectory,
     /// Read a shell command (`M-!`).
-    ShellCommand {
-        input: String,
-        cursor: usize,
-        /// Highlighted completion candidate, moved with Up/Down.
-        selected: Option<usize>,
-        /// Candidates from the last Tab, shown until the prompt changes.
-        candidates: Vec<String>,
-    },
+    ShellCommand,
     /// A `yes-or-no-p` confirmation: type the answer, then `RET`.
     Confirm {
         message: String,
-        input: String,
-        cursor: usize,
         action: PendingAction,
     },
 }
+
+/// The active minibuffer prompt, if any.
+pub type Prompt = Option<emacs::prompt::PromptEdit<DiredPromptKind>>;
 
 /// A completion for the shell-command prompt. `start` and `end` are char
 /// indices of the token to replace, and candidates are replacement tokens.
@@ -372,12 +340,6 @@ pub struct App {
     quoted: bool,
     last_command: LastCommand,
     last_yank: Option<(Pos, Pos)>,
-    /// Mark within the active minibuffer input, as a char index.
-    prompt_mark: Option<usize>,
-    /// Range of the last prompt yank, for `M-y` (`yank-pop`).
-    prompt_last_yank: Option<(usize, usize)>,
-    /// True after `C-x` in a prompt, waiting for `C-x` (`C-x C-x`).
-    prompt_cx: bool,
     dabbrev: Option<Dabbrev>,
     /// Whether kills/copies are written to the system clipboard (OSC 52).
     clipboard: bool,
@@ -439,7 +401,7 @@ impl App {
             viewport_rows: 20,
             viewport_cols: 80,
             should_quit: false,
-            prompt: Prompt::None,
+            prompt: None,
             minibuffer_rows: 1,
             minibuffer_had_prompt: false,
             prefix: Prefix::None,
@@ -451,9 +413,6 @@ impl App {
             quoted: false,
             last_command: LastCommand::Other,
             last_yank: None,
-            prompt_mark: None,
-            prompt_last_yank: None,
-            prompt_cx: false,
             dabbrev: None,
             clipboard: true,
             pasting_until: None,
@@ -909,12 +868,10 @@ impl App {
             .as_ref()
             .is_some_and(|job| job.buffer_name.as_deref() == Some(name.as_str()));
         if live {
-            self.prompt = Prompt::Confirm {
+            self.prompt = Some(emacs::prompt::PromptEdit::new(DiredPromptKind::Confirm {
                 message: format!("Buffer {name} has a running process; kill it? (yes or no) "),
-                input: String::new(),
-                cursor: 0,
                 action: PendingAction::KillShellBuffer { name },
-            };
+            }));
         } else {
             self.kill_buffer(idx);
         }
@@ -1042,12 +999,9 @@ impl App {
         } else {
             None
         };
-        self.prompt = Prompt::ShellCommand {
-            input: String::new(),
-            cursor: 0,
-            selected: None,
-            candidates: Vec::new(),
-        };
+        self.prompt = Some(emacs::prompt::PromptEdit::new(
+            DiredPromptKind::ShellCommand,
+        ));
     }
 
     fn run_shell_command(&mut self, command: &str) {
@@ -1759,12 +1713,10 @@ impl App {
     fn ask_wdired_conflict(&mut self, commit: WdiredCommit) {
         if let Some(&position) = commit.conflicts.get(commit.next_conflict) {
             let target = commit.renames[position].2.display();
-            self.prompt = Prompt::Confirm {
+            self.prompt = Some(emacs::prompt::PromptEdit::new(DiredPromptKind::Confirm {
                 message: format!("Overwrite {}? (yes or no) ", target),
-                input: String::new(),
-                cursor: 0,
                 action: PendingAction::WdiredCommit(commit),
-            };
+            }));
         } else {
             self.run_wdired_renames(commit);
         }
@@ -2424,10 +2376,10 @@ impl App {
                     .map(|e| e.to_string_lossy().into_owned())
             })
             .unwrap_or_default();
-        self.prompt = Prompt::MarkExtension {
-            cursor: input.chars().count(),
+        self.prompt = Some(emacs::prompt::PromptEdit::with_input(
+            DiredPromptKind::MarkExtension,
             input,
-        };
+        ));
     }
 
     /// Mark every file whose name ends in `.<ext>` (`* .`).
@@ -2600,12 +2552,10 @@ impl App {
                 })
                 .unwrap_or_default()
         };
-        self.prompt = Prompt::Rename {
-            cursor: input.chars().count(),
+        self.prompt = Some(emacs::prompt::PromptEdit::with_input(
+            DiredPromptKind::Rename { copy },
             input,
-            selected: None,
-            copy,
-        };
+        ));
     }
 
     /// Rename/move the marked files (or the file at point) to `target` (`R`).
@@ -2753,11 +2703,10 @@ impl App {
         if !input.ends_with(std::path::MAIN_SEPARATOR) {
             input.push(std::path::MAIN_SEPARATOR);
         }
-        self.prompt = Prompt::CreateDirectory {
-            cursor: input.chars().count(),
+        self.prompt = Some(emacs::prompt::PromptEdit::with_input(
+            DiredPromptKind::CreateDirectory,
             input,
-            selected: None,
-        };
+        ));
     }
 
     /// Create the directory `target` (`+`), like `dired-create-directory`.
@@ -2812,12 +2761,10 @@ impl App {
                         .as_ref()
                         .map(|d| (d.entries[i].name.clone(), d.entries[i].path.clone()))
                 }) {
-                    self.prompt = Prompt::Confirm {
+                    self.prompt = Some(emacs::prompt::PromptEdit::new(DiredPromptKind::Confirm {
                         message: format!("Delete {name} (yes or no) "),
-                        input: String::new(),
-                        cursor: 0,
                         action: PendingAction::Current(path),
-                    };
+                    }));
                     return;
                 }
             }
@@ -2834,12 +2781,10 @@ impl App {
             Mark::Flagged => (PendingAction::Flagged, "flagged"),
             _ => (PendingAction::Marked, "marked"),
         };
-        self.prompt = Prompt::Confirm {
+        self.prompt = Some(emacs::prompt::PromptEdit::new(DiredPromptKind::Confirm {
             message: format!("Delete {count} {what} file(s)? (yes or no) "),
-            input: String::new(),
-            cursor: 0,
             action,
-        };
+        }));
     }
 
     /// Run a confirmed action.
@@ -2894,10 +2839,8 @@ impl App {
             let path = &paths[index];
             if !all && directory_has_entries(path) {
                 let name = self.dired_relative(path);
-                self.prompt = Prompt::Confirm {
+                self.prompt = Some(emacs::prompt::PromptEdit::new(DiredPromptKind::Confirm {
                     message: format!("Recursively delete {name}? (yes, no, all, quit) "),
-                    input: String::new(),
-                    cursor: 0,
                     action: PendingAction::Delete {
                         paths,
                         index,
@@ -2905,7 +2848,7 @@ impl App {
                         errors,
                         all,
                     },
-                };
+                }));
                 return;
             }
             delete_one(path, &mut deleted, &mut errors);
@@ -3312,7 +3255,7 @@ impl App {
             }
             return;
         }
-        if !matches!(self.prompt, Prompt::None) {
+        if self.prompt.is_some() {
             self.handle_prompt_key(key);
             return;
         }
@@ -3591,7 +3534,7 @@ impl App {
 
     /// Log the echo-area message currently on screen, if it has changed.
     pub(crate) fn capture_echo_message(&mut self) {
-        if !matches!(self.prompt, Prompt::None) || self.search.active {
+        if self.prompt.is_some() || self.search.active {
             return;
         }
         if self.message_cursor.is_some()
@@ -4181,21 +4124,14 @@ impl App {
 
     fn start_switch_buffer(&mut self, other_window: bool) {
         self.history.reset_navigation();
-        self.prompt = Prompt::SwitchBuffer {
-            input: String::new(),
-            cursor: 0,
-            selected: 0,
-            other_window,
-        };
+        self.prompt = Some(emacs::prompt::PromptEdit::new(
+            DiredPromptKind::SwitchBuffer { other_window },
+        ));
     }
 
     fn start_kill_buffer(&mut self) {
         self.history.reset_navigation();
-        self.prompt = Prompt::KillBuffer {
-            input: String::new(),
-            cursor: 0,
-            selected: 0,
-        };
+        self.prompt = Some(emacs::prompt::PromptEdit::new(DiredPromptKind::KillBuffer));
     }
 
     fn start_find_file(&mut self, dired: bool, other_window: bool) {
@@ -4204,13 +4140,13 @@ impl App {
         if !input.ends_with(std::path::MAIN_SEPARATOR) {
             input.push(std::path::MAIN_SEPARATOR);
         }
-        self.prompt = Prompt::FindFile {
-            cursor: input.chars().count(),
+        self.prompt = Some(emacs::prompt::PromptEdit::with_input(
+            DiredPromptKind::FindFile {
+                dired,
+                other_window,
+            },
             input,
-            dired,
-            other_window,
-            selected: None,
-        };
+        ));
     }
 
     /// The directory new prompts start in: the current buffer's directory, or
@@ -4568,150 +4504,57 @@ impl App {
     }
 
     fn prompt_move(&mut self, count: usize, delta: isize) {
-        let shell_input = match &self.prompt {
-            Prompt::ShellCommand {
-                input,
-                cursor,
-                candidates,
-                ..
-            } if candidates.is_empty() => Some((input.clone(), *cursor)),
-            _ => None,
-        };
-        let shell_candidates = shell_input
-            .map(|(input, cursor)| self.shell_completion(&input, cursor).candidates)
-            .unwrap_or_default();
-        if let Prompt::ShellCommand {
-            selected,
-            candidates,
-            ..
-        } = &mut self.prompt
-        {
-            if candidates.is_empty() {
-                *candidates = shell_candidates;
-            }
-            if !candidates.is_empty() {
-                *selected = select_move(*selected, candidates.len(), delta);
+        let shell = self.prompt.as_ref().and_then(|edit| {
+            matches!(edit.kind, DiredPromptKind::ShellCommand)
+                .then(|| (edit.input.clone(), edit.cursor, edit.candidates.is_empty()))
+        });
+        if let Some((input, cursor, empty)) = shell {
+            let candidates = if empty {
+                self.shell_completion(&input, cursor).candidates
+            } else {
+                Vec::new()
+            };
+            if let Some(edit) = self.prompt.as_mut() {
+                if edit.candidates.is_empty() && !candidates.is_empty() {
+                    edit.candidates = candidates;
+                }
+                if !edit.candidates.is_empty() {
+                    let n = edit.candidates.len();
+                    edit.move_selection(n, delta);
+                }
             }
             return;
         }
-        if let Prompt::FindFile { selected, .. }
-        | Prompt::Rename { selected, .. }
-        | Prompt::CreateDirectory { selected, .. } = &mut self.prompt
-        {
-            *selected = select_move(*selected, count, delta);
-            return;
+        if let Some(edit) = self.prompt.as_mut() {
+            match edit.kind {
+                DiredPromptKind::SwitchBuffer { .. }
+                | DiredPromptKind::KillBuffer
+                | DiredPromptKind::FindFile { .. }
+                | DiredPromptKind::Rename { .. }
+                | DiredPromptKind::CreateDirectory => {
+                    edit.move_selection(count, delta);
+                }
+                _ => {}
+            }
         }
-        let selected = match &mut self.prompt {
-            Prompt::SwitchBuffer { selected, .. } | Prompt::KillBuffer { selected, .. } => selected,
-            Prompt::None
-            | Prompt::Confirm { .. }
-            | Prompt::FindFile { .. }
-            | Prompt::Rename { .. }
-            | Prompt::CreateDirectory { .. }
-            | Prompt::MarkExtension { .. }
-            | Prompt::ShellCommand { .. } => return,
-        };
-        if count == 0 {
-            *selected = 0;
-            return;
-        }
-        let next = *selected as isize + delta;
-        *selected = next.clamp(0, count as isize - 1) as usize;
     }
 
-    fn prompt_edit<R>(&mut self, f: impl FnOnce(&mut String, &mut usize) -> R) -> Option<R> {
-        let (input, cursor) = match &mut self.prompt {
-            Prompt::SwitchBuffer { input, cursor, .. }
-            | Prompt::KillBuffer { input, cursor, .. }
-            | Prompt::FindFile { input, cursor, .. }
-            | Prompt::Rename { input, cursor, .. }
-            | Prompt::MarkExtension { input, cursor }
-            | Prompt::CreateDirectory { input, cursor, .. }
-            | Prompt::ShellCommand { input, cursor, .. }
-            | Prompt::Confirm { input, cursor, .. } => (input, cursor),
-            Prompt::None => return None,
-        };
-        Some(f(input, cursor))
-    }
-
-    fn prompt_cursor_pos(&self) -> Option<usize> {
-        match &self.prompt {
-            Prompt::SwitchBuffer { cursor, .. }
-            | Prompt::KillBuffer { cursor, .. }
-            | Prompt::FindFile { cursor, .. }
-            | Prompt::Rename { cursor, .. }
-            | Prompt::MarkExtension { cursor, .. }
-            | Prompt::CreateDirectory { cursor, .. }
-            | Prompt::ShellCommand { cursor, .. }
-            | Prompt::Confirm { cursor, .. } => Some(*cursor),
-            Prompt::None => None,
-        }
+    fn prompt_edit<R>(
+        &mut self,
+        f: impl FnOnce(&mut emacs::prompt::PromptEdit<DiredPromptKind>) -> R,
+    ) -> Option<R> {
+        self.prompt.as_mut().map(f)
     }
 
     fn prompt_set_mark(&mut self) {
-        if let Some(cursor) = self.prompt_cursor_pos() {
-            emacs::prompt::set_mark(&mut self.prompt_mark, cursor);
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.set_mark();
             self.message = Some("Mark set".to_string());
         }
     }
 
     fn prompt_exchange_point_and_mark(&mut self) {
-        if self.prompt_mark.is_none() || self.prompt_cursor_pos().is_none() {
-            return;
-        }
-        let mut mark = self.prompt_mark;
-        if self
-            .prompt_edit(|_, cursor| emacs::prompt::exchange_point_and_mark(cursor, &mut mark))
-            .is_some()
-        {
-            self.prompt_mark = mark;
-        }
-    }
-
-    fn prompt_kill_region(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed =
-            self.prompt_edit(|input, cursor| emacs::prompt::kill_region(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if let Some(Some(killed)) = killed {
-            self.kill_new(&killed, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
-            self.last_command = LastCommand::Kill;
-        }
-    }
-
-    fn prompt_copy_region(&mut self, prev: LastCommand) {
-        let Some(cursor) = self.prompt_cursor_pos() else {
-            return;
-        };
-        let mark = self.prompt_mark;
-        let text = self
-            .prompt_edit(|input, _| emacs::prompt::copy_region(input, cursor, mark))
-            .flatten();
-        if let Some(text) = text {
-            self.kill_new(&text, prev == LastCommand::Kill);
-            self.last_command = LastCommand::Kill;
-        }
-    }
-
-    fn prompt_reset_selection(&mut self) {
-        match &mut self.prompt {
-            Prompt::SwitchBuffer { selected, .. } | Prompt::KillBuffer { selected, .. } => {
-                *selected = 0
-            }
-            Prompt::FindFile { selected, .. }
-            | Prompt::Rename { selected, .. }
-            | Prompt::CreateDirectory { selected, .. } => *selected = None,
-            Prompt::ShellCommand {
-                selected,
-                candidates,
-                ..
-            } => {
-                *selected = None;
-                candidates.clear();
-            }
-            _ => {}
-        }
+        self.prompt_edit(|edit| edit.exchange_point_and_mark());
     }
 
     fn prompt_history_prev(&mut self) {
@@ -4726,7 +4569,7 @@ impl App {
             self.history.prev(&current)
         };
         if let Some(text) = text {
-            self.set_prompt_input(text);
+            self.set_prompt_input(&text);
         }
     }
 
@@ -4742,32 +4585,26 @@ impl App {
             self.history.next()
         };
         if let Some(text) = text {
-            self.set_prompt_input(text);
+            self.set_prompt_input(&text);
         }
     }
 
     /// The current prompt input and which history it navigates, if any.
     fn prompt_history_input(&self) -> Option<(String, bool, bool)> {
-        let (input, shell, file) = match &self.prompt {
-            Prompt::ShellCommand { input, .. } => (input, true, false),
-            Prompt::FindFile { input, .. }
-            | Prompt::Rename { input, .. }
-            | Prompt::CreateDirectory { input, .. } => (input, false, true),
-            Prompt::SwitchBuffer { input, .. } | Prompt::KillBuffer { input, .. } => {
-                (input, false, false)
-            }
-            Prompt::None | Prompt::MarkExtension { .. } | Prompt::Confirm { .. } => return None,
+        let edit = self.prompt.as_ref()?;
+        let (shell, file) = match edit.kind {
+            DiredPromptKind::ShellCommand => (true, false),
+            DiredPromptKind::FindFile { .. }
+            | DiredPromptKind::Rename { .. }
+            | DiredPromptKind::CreateDirectory => (false, true),
+            DiredPromptKind::SwitchBuffer { .. } | DiredPromptKind::KillBuffer => (false, false),
+            DiredPromptKind::MarkExtension | DiredPromptKind::Confirm { .. } => return None,
         };
-        Some((input.clone(), shell, file))
+        Some((edit.input.clone(), shell, file))
     }
 
-    fn set_prompt_input(&mut self, text: String) {
-        let len = text.chars().count();
-        self.prompt_edit(|input, cursor| {
-            *input = text;
-            *cursor = len;
-        });
-        self.prompt_reset_selection();
+    fn set_prompt_input(&mut self, text: &str) {
+        self.prompt_edit(|edit| edit.set_input(text));
     }
 
     fn prompt_insert(&mut self, c: char) {
@@ -4776,139 +4613,94 @@ impl App {
     }
 
     fn prompt_insert_str(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut mark = self.prompt_mark;
-        let inserted = self.prompt_edit(|input, cursor| {
-            emacs::prompt::insert(input, cursor, &mut mark, text);
-        });
-        self.prompt_mark = mark;
-        if inserted.is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.insert_str(text)) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_delete_backward(&mut self) {
-        let mut mark = self.prompt_mark;
-        let removed = self
-            .prompt_edit(|input, cursor| emacs::prompt::delete_backward(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if removed.flatten().is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.delete_backward()) == Some(true) {
+            self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_delete_forward(&mut self) {
-        let mut mark = self.prompt_mark;
-        let removed = self
-            .prompt_edit(|input, cursor| emacs::prompt::delete_forward(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if removed.flatten().is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.delete_forward()) == Some(true) {
+            self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_transpose_chars(&mut self) {
-        let changed = self.prompt_edit(emacs::prompt::transpose_chars);
-        if changed == Some(true) {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.transpose_chars()) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_transpose_words(&mut self) {
-        let changed = self.prompt_edit(emacs::prompt::transpose_words);
-        if changed == Some(true) {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.transpose_words()) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_forward_word(&mut self) {
-        self.prompt_edit(|input, cursor| emacs::prompt::forward_word(input, cursor));
+        self.prompt_edit(|edit| edit.forward_word());
     }
 
     fn prompt_backward_word(&mut self) {
-        self.prompt_edit(|input, cursor| emacs::prompt::backward_word(input, cursor));
+        self.prompt_edit(|edit| edit.backward_word());
     }
 
     fn prompt_backward_kill_word(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed = self.prompt_edit(|input, cursor| {
-            emacs::prompt::backward_kill_word(input, cursor, &mut mark)
-        });
-        self.prompt_mark = mark;
-        if let Some(Some(text)) = killed {
+        let killed = self
+            .prompt
+            .as_mut()
+            .and_then(|edit| edit.backward_kill_word());
+        if let Some(text) = killed {
             self.kill_new(&text, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
         }
     }
 
     fn prompt_kill_word(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed =
-            self.prompt_edit(|input, cursor| emacs::prompt::kill_word(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if let Some(Some(text)) = killed {
+        let killed = self.prompt.as_mut().and_then(|edit| edit.kill_word());
+        if let Some(text) = killed {
             self.kill_new(&text, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
         }
     }
 
     fn prompt_case_word(&mut self, up: bool) {
-        let mut mark = self.prompt_mark;
-        let changed = self
-            .prompt_edit(|input, cursor| emacs::prompt::case_word(input, cursor, &mut mark, up));
-        self.prompt_mark = mark;
-        if changed.flatten().is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.case_word(up)) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_move_cursor(&mut self, delta: isize) {
-        self.prompt_edit(|input, cursor| emacs::prompt::move_cursor(input, cursor, delta));
+        self.prompt_edit(|edit| edit.move_cursor(delta));
     }
 
     fn prompt_cursor_start(&mut self) {
-        self.prompt_edit(|_, cursor| emacs::prompt::cursor_start(cursor));
+        self.prompt_edit(|edit| edit.cursor_start());
     }
 
     fn prompt_cursor_end(&mut self) {
-        self.prompt_edit(|input, cursor| emacs::prompt::cursor_end(input, cursor));
+        self.prompt_edit(|edit| edit.cursor_end());
     }
 
     fn prompt_kill_line(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed =
-            self.prompt_edit(|input, cursor| emacs::prompt::kill_line(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if let Some(Some(killed)) = killed {
+        let killed = self.prompt.as_mut().and_then(|edit| edit.kill_line());
+        if let Some(killed) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
         }
     }
 
     fn prompt_yank(&mut self) {
-        let text = match self.kill_ring.yank() {
-            Some(text) => text,
-            None => return,
+        let Some(text) = self.kill_ring.yank() else {
+            return;
         };
-        let mut mark = self.prompt_mark;
-        let inserted = self.prompt_edit(|input, cursor| {
-            let start = (*cursor).min(input.chars().count());
-            emacs::prompt::insert(input, cursor, &mut mark, &text);
-            (start, start + text.chars().count())
-        });
-        self.prompt_mark = mark;
-        if let Some((start, end)) = inserted {
-            self.prompt_last_yank = Some((start, end));
-            self.prompt_reset_selection();
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.yank(&text);
             self.last_command = LastCommand::Yank;
         }
     }
@@ -4917,52 +4709,46 @@ impl App {
         if prev != LastCommand::Yank {
             return;
         }
-        let Some((start, end)) = self.prompt_last_yank else {
-            return;
-        };
         let Some(text) = self.kill_ring.yank_pop() else {
             return;
         };
-        let replaced = self.prompt_edit(|input, cursor| {
-            let (start, end) = emacs::prompt::replace_range(input, start, end, &text);
-            *cursor = end;
-            (start, end)
-        });
-        if let Some((start, end)) = replaced {
-            self.prompt_mark = None;
-            self.prompt_last_yank = Some((start, end));
-            self.prompt_reset_selection();
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.yank_pop(&text);
             self.last_command = LastCommand::Yank;
         }
     }
 
+    fn prompt_kill_region(&mut self, prev: LastCommand) {
+        let killed = self.prompt.as_mut().and_then(|edit| edit.kill_region());
+        if let Some(killed) = killed {
+            self.kill_new(&killed, prev == LastCommand::Kill);
+            self.last_command = LastCommand::Kill;
+        }
+    }
+
+    fn prompt_copy_region(&mut self, prev: LastCommand) {
+        let text = self.prompt.as_ref().and_then(|edit| edit.copy_region());
+        if let Some(text) = text {
+            self.kill_new(&text, prev == LastCommand::Kill);
+            self.last_command = LastCommand::Kill;
+        }
+    }
+
     fn prompt_complete(&mut self) {
-        self.prompt_mark = None;
-        self.prompt_last_yank = None;
         self.last_command = LastCommand::Other;
-        let shell_prompt = match &self.prompt {
-            Prompt::ShellCommand {
-                input,
-                cursor,
-                selected,
-                ..
-            } => Some((input.clone(), *cursor, *selected)),
-            _ => None,
-        };
-        if let Some((input, cursor, selected)) = shell_prompt {
+        let shell = self.prompt.as_ref().and_then(|edit| {
+            matches!(edit.kind, DiredPromptKind::ShellCommand)
+                .then(|| (edit.input.clone(), edit.cursor, edit.selected))
+        });
+        if let Some((input, cursor, selected)) = shell {
             let completion = self.shell_completion(&input, cursor);
             let start = completion.start;
             let end = completion.end;
             let candidates = completion.candidates;
             if candidates.is_empty() {
-                if let Prompt::ShellCommand {
-                    selected,
-                    candidates,
-                    ..
-                } = &mut self.prompt
-                {
-                    *selected = None;
-                    candidates.clear();
+                if let Some(edit) = self.prompt.as_mut() {
+                    edit.selected = None;
+                    edit.candidates.clear();
                 }
                 return;
             }
@@ -4982,86 +4768,67 @@ impl App {
             });
             let is_directory = unique && completion_is_directory(&completed);
             let new_cursor = start + completed.chars().count();
-            if let Prompt::ShellCommand {
-                input: prompt_input,
-                cursor: prompt_cursor,
-                selected: prompt_selected,
-                candidates: shown,
-            } = &mut self.prompt
-            {
-                let from = char_to_byte(prompt_input, start);
-                let to = char_to_byte(prompt_input, end);
-                prompt_input.replace_range(from..to, &completed);
-                *prompt_cursor = new_cursor;
-                *prompt_selected = None;
-                *shown = if unique && !is_directory {
+            if let Some(edit) = self.prompt.as_mut() {
+                let from = char_to_byte(&edit.input, start);
+                let to = char_to_byte(&edit.input, end);
+                edit.input.replace_range(from..to, &completed);
+                edit.cursor = new_cursor;
+                edit.selected = None;
+                edit.candidates = if unique && !is_directory {
                     Vec::new()
                 } else {
                     candidates
                 };
                 if unique && !is_directory {
-                    prompt_input.insert(char_to_byte(prompt_input, new_cursor), ' ');
-                    *prompt_cursor = new_cursor + 1;
+                    edit.input
+                        .insert(char_to_byte(&edit.input, new_cursor), ' ');
+                    edit.cursor = new_cursor + 1;
                 }
             }
             if is_directory {
-                let (input, cursor) = match &self.prompt {
-                    Prompt::ShellCommand { input, cursor, .. } => (input.clone(), *cursor),
-                    _ => return,
+                let (input, cursor) = match self.prompt.as_ref() {
+                    Some(edit) => (edit.input.clone(), edit.cursor),
+                    None => return,
                 };
                 let candidates = self.shell_completion(&input, cursor).candidates;
-                if let Prompt::ShellCommand {
-                    candidates: shown, ..
-                } = &mut self.prompt
-                {
-                    *shown = candidates;
+                if let Some(edit) = self.prompt.as_mut() {
+                    edit.candidates = candidates;
                 }
             }
             return;
         }
-        let typed = match &self.prompt {
-            Prompt::SwitchBuffer { input, .. }
-            | Prompt::KillBuffer { input, .. }
-            | Prompt::FindFile { input, .. }
-            | Prompt::Rename { input, .. }
-            | Prompt::CreateDirectory { input, .. } => input.clone(),
-            Prompt::None
-            | Prompt::Confirm { .. }
-            | Prompt::MarkExtension { .. }
-            | Prompt::ShellCommand { .. } => return,
+        let Some((kind, input)) = self
+            .prompt
+            .as_ref()
+            .map(|edit| (edit.kind.clone(), edit.input.clone()))
+        else {
+            return;
         };
-        let candidates = match &self.prompt {
-            Prompt::SwitchBuffer { input, .. } => self
-                .switch_candidates(input)
+        let typed = input.clone();
+        let candidates = match kind {
+            DiredPromptKind::SwitchBuffer { .. } => self
+                .switch_candidates(&input)
                 .into_iter()
                 .map(|i| self.buffers[i].name.clone())
                 .collect::<Vec<_>>(),
-            Prompt::KillBuffer { input, .. } => self
-                .kill_candidates(input)
+            DiredPromptKind::KillBuffer => self
+                .kill_candidates(&input)
                 .into_iter()
                 .map(|i| self.buffers[i].name.clone())
                 .collect::<Vec<_>>(),
-            Prompt::FindFile { input, dired, .. } => self.file_candidates(input, *dired),
-            Prompt::Rename { input, copy, .. } => {
-                self.file_candidates(input, *copy || self.dired_paths(Mark::Marked).len() > 1)
+            DiredPromptKind::FindFile { dired, .. } => self.file_candidates(&input, dired),
+            DiredPromptKind::Rename { copy } => {
+                self.file_candidates(&input, copy || self.dired_paths(Mark::Marked).len() > 1)
             }
-            Prompt::CreateDirectory { input, .. } => self.file_candidates(input, false),
-            Prompt::None
-            | Prompt::Confirm { .. }
-            | Prompt::MarkExtension { .. }
-            | Prompt::ShellCommand { .. } => return,
+            DiredPromptKind::CreateDirectory => self.file_candidates(&input, false),
+            DiredPromptKind::MarkExtension
+            | DiredPromptKind::ShellCommand
+            | DiredPromptKind::Confirm { .. } => return,
         };
         if candidates.is_empty() {
             return;
         }
-        // A highlighted completion wins over the common prefix, so Tab can
-        // accept the directory picked from the candidate list.
-        let selected = match &self.prompt {
-            Prompt::FindFile { selected, .. }
-            | Prompt::Rename { selected, .. }
-            | Prompt::CreateDirectory { selected, .. } => *selected,
-            _ => None,
-        };
+        let selected = self.prompt.as_ref().and_then(|edit| edit.selected);
         let completion = selected
             .and_then(|i| candidates.get(i).cloned())
             .unwrap_or_else(|| {
@@ -5071,65 +4838,24 @@ impl App {
                     completion_prefix(&typed, &candidates)
                 }
             });
-        match &mut self.prompt {
-            Prompt::SwitchBuffer {
-                input,
-                cursor,
-                selected,
-                ..
-            }
-            | Prompt::KillBuffer {
-                input,
-                cursor,
-                selected,
-            } => {
-                *cursor = completion.chars().count();
-                *input = completion;
-                *selected = 0;
-            }
-            Prompt::FindFile {
-                input,
-                cursor,
-                selected,
-                ..
-            }
-            | Prompt::Rename {
-                input,
-                cursor,
-                selected,
-                ..
-            }
-            | Prompt::CreateDirectory {
-                input,
-                cursor,
-                selected,
-            } => {
-                *cursor = completion.chars().count();
-                *input = completion;
-                *selected = None;
-            }
-            _ => {}
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.apply_completion(&completion);
         }
     }
 
     fn cancel_prompt(&mut self) {
-        self.prompt = Prompt::None;
-        self.prompt_mark = None;
-        self.prompt_last_yank = None;
-        self.prompt_cx = false;
+        self.prompt = None;
         self.powershell_completer = None;
-        self.message = Option::None;
+        self.message = None;
     }
 
-    /// Show `read-answer`'s invalid-answer message, keeping the prompt hidden
-    /// until a key arrives or the timeout elapses.
     fn flash_invalid_answer(&mut self, prompt: Prompt, options: &[&str]) {
         let choices = options
             .iter()
             .map(|option| format!("'{option}'"))
             .collect::<Vec<_>>()
             .join(" or ");
-        self.prompt = Prompt::None;
+        self.prompt = None;
         self.confirm_flash = Some((prompt, Instant::now() + CONFIRM_FLASH));
         self.message = Some(format!("Please answer {choices}."));
     }
@@ -5165,8 +4891,10 @@ impl App {
             }
             return;
         }
-        if self.prompt_cx {
-            self.prompt_cx = false;
+        if self.prompt.as_ref().is_some_and(|edit| edit.cx) {
+            if let Some(edit) = self.prompt.as_mut() {
+                edit.cx = false;
+            }
             if key.code == KeyCode::Esc {
                 self.cancel_prompt();
             } else if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -5177,7 +4905,9 @@ impl App {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
-            self.prompt_cx = true;
+            if let Some(edit) = self.prompt.as_mut() {
+                edit.cx = true;
+            }
             return;
         }
         match key.code {
@@ -5199,16 +4929,24 @@ impl App {
             }
             _ => {}
         }
-        let count = match &self.prompt {
-            Prompt::SwitchBuffer { input, .. } => self.switch_candidates(input).len(),
-            Prompt::KillBuffer { input, .. } => self.kill_candidates(input).len(),
-            Prompt::FindFile { input, dired, .. } => self.file_candidates(input, *dired).len(),
-            Prompt::Rename { input, copy, .. } => self
-                .file_candidates(input, *copy || self.dired_paths(Mark::Marked).len() > 1)
-                .len(),
-            Prompt::CreateDirectory { input, .. } => self.file_candidates(input, false).len(),
-            Prompt::ShellCommand { candidates, .. } => candidates.len(),
-            Prompt::None | Prompt::Confirm { .. } | Prompt::MarkExtension { .. } => 0,
+        let count = match self.prompt.as_ref() {
+            Some(edit) => match &edit.kind {
+                DiredPromptKind::SwitchBuffer { .. } => self.switch_candidates(&edit.input).len(),
+                DiredPromptKind::KillBuffer => self.kill_candidates(&edit.input).len(),
+                DiredPromptKind::FindFile { dired, .. } => {
+                    self.file_candidates(&edit.input, *dired).len()
+                }
+                DiredPromptKind::Rename { copy } => self
+                    .file_candidates(
+                        &edit.input,
+                        *copy || self.dired_paths(Mark::Marked).len() > 1,
+                    )
+                    .len(),
+                DiredPromptKind::CreateDirectory => self.file_candidates(&edit.input, false).len(),
+                DiredPromptKind::ShellCommand => edit.candidates.len(),
+                DiredPromptKind::MarkExtension | DiredPromptKind::Confirm { .. } => 0,
+            },
+            _ => 0,
         };
         use Action::*;
         let action = keymap::translate(key);
@@ -5258,26 +4996,21 @@ impl App {
     }
 
     fn commit_prompt(&mut self) {
-        self.prompt_mark = None;
-        self.prompt_last_yank = None;
-        self.prompt_cx = false;
         self.powershell_completer = None;
         self.message = Option::None;
-        match std::mem::replace(&mut self.prompt, Prompt::None) {
-            Prompt::None => {}
-            Prompt::SwitchBuffer {
-                input,
-                selected,
-                other_window,
-                ..
-            } => {
-                let candidates = self.switch_candidates(&input);
+        let Some(edit) = self.prompt.take() else {
+            return;
+        };
+        match edit.kind {
+            DiredPromptKind::SwitchBuffer { other_window } => {
+                let candidates = self.switch_candidates(&edit.input);
+                let selected = edit.selected_index(candidates.len());
                 let target = if let Some(&i) = candidates.get(selected) {
                     Some(i)
-                } else if input.trim().is_empty() {
+                } else if edit.input.trim().is_empty() {
                     Some(self.previous)
                 } else {
-                    self.find_buffer(input.trim())
+                    self.find_buffer(edit.input.trim())
                 };
                 if let Some(i) = target {
                     if other_window {
@@ -5286,39 +5019,35 @@ impl App {
                         self.switch_to(i);
                     }
                 } else {
-                    self.message = Some(format!("No such buffer: {}", input.trim()));
+                    self.message = Some(format!("No such buffer: {}", edit.input.trim()));
                 }
-                self.history.push(&input);
+                self.history.push(&edit.input);
             }
-            Prompt::KillBuffer {
-                input, selected, ..
-            } => {
-                let candidates = self.kill_candidates(&input);
+            DiredPromptKind::KillBuffer => {
+                let candidates = self.kill_candidates(&edit.input);
+                let selected = edit.selected_index(candidates.len());
                 if let Some(&i) = candidates.get(selected) {
                     self.request_kill_buffer(i);
-                } else if let Some(i) = self.find_buffer(input.trim()) {
+                } else if let Some(i) = self.find_buffer(edit.input.trim()) {
                     self.request_kill_buffer(i);
-                } else if input.trim().is_empty() {
+                } else if edit.input.trim().is_empty() {
                     let cur = self.current;
                     self.request_kill_buffer(cur);
                 } else {
-                    self.message = Some(format!("No such buffer: {}", input.trim()));
+                    self.message = Some(format!("No such buffer: {}", edit.input.trim()));
                 }
-                self.history.push(&input);
+                self.history.push(&edit.input);
             }
-            Prompt::FindFile {
-                input,
+            DiredPromptKind::FindFile {
                 dired,
                 other_window,
-                selected,
-                ..
             } => {
                 // Use the highlighted completion if one was chosen with
                 // Up/Down; otherwise the typed input.
-                let candidates = self.file_candidates(&input, dired);
-                let chosen = match selected {
-                    Some(i) => candidates.get(i).cloned().unwrap_or(input),
-                    None => input,
+                let candidates = self.file_candidates(&edit.input, dired);
+                let chosen = match edit.selected {
+                    Some(i) => candidates.get(i).cloned().unwrap_or(edit.input),
+                    None => edit.input,
                 };
                 let path = self.expand_path(&chosen);
                 if path.as_os_str().is_empty() {
@@ -5345,16 +5074,11 @@ impl App {
                 }
                 self.file_history.push(&chosen);
             }
-            Prompt::Rename {
-                input,
-                selected,
-                copy,
-                ..
-            } => {
-                let candidates = self.file_candidates(&input, copy);
-                let chosen = match selected {
-                    Some(i) => candidates.get(i).cloned().unwrap_or(input),
-                    None => input,
+            DiredPromptKind::Rename { copy } => {
+                let candidates = self.file_candidates(&edit.input, copy);
+                let chosen = match edit.selected {
+                    Some(i) => candidates.get(i).cloned().unwrap_or(edit.input),
+                    None => edit.input,
                 };
                 self.file_history.push(&chosen);
                 if copy {
@@ -5363,32 +5087,25 @@ impl App {
                     self.commit_rename(&chosen);
                 }
             }
-            Prompt::CreateDirectory {
-                input, selected, ..
-            } => {
-                let candidates = self.file_candidates(&input, false);
-                let chosen = match selected {
-                    Some(i) => candidates.get(i).cloned().unwrap_or(input),
-                    None => input,
+            DiredPromptKind::CreateDirectory => {
+                let candidates = self.file_candidates(&edit.input, false);
+                let chosen = match edit.selected {
+                    Some(i) => candidates.get(i).cloned().unwrap_or(edit.input),
+                    None => edit.input,
                 };
                 self.file_history.push(&chosen);
                 self.commit_create_directory(&chosen);
             }
-            Prompt::MarkExtension { input, .. } => self.mark_by_extension(&input),
-            Prompt::ShellCommand { input, .. } => self.run_shell_command(&input),
-            Prompt::Confirm {
-                message,
-                input,
-                action,
-                ..
-            } => match action {
+            DiredPromptKind::MarkExtension => self.mark_by_extension(&edit.input),
+            DiredPromptKind::ShellCommand => self.run_shell_command(&edit.input),
+            DiredPromptKind::Confirm { message, action } => match action {
                 PendingAction::Delete {
                     paths,
                     index,
                     deleted,
                     errors,
                     all,
-                } => match recursive_answer(&input) {
+                } => match recursive_answer(&edit.input) {
                     RecursiveAnswer::Yes => {
                         self.run_pending(PendingAction::Delete {
                             paths,
@@ -5410,10 +5127,8 @@ impl App {
                     }
                     RecursiveAnswer::Invalid => {
                         self.flash_invalid_answer(
-                            Prompt::Confirm {
+                            Some(emacs::prompt::PromptEdit::new(DiredPromptKind::Confirm {
                                 message,
-                                input: String::new(),
-                                cursor: 0,
                                 action: PendingAction::Delete {
                                     paths,
                                     index,
@@ -5421,25 +5136,23 @@ impl App {
                                     errors,
                                     all,
                                 },
-                            },
+                            })),
                             &["yes", "no", "all", "quit"],
                         );
                     }
                 },
                 action => {
-                    if answer_is_yes(&input) {
+                    if answer_is_yes(&edit.input) {
                         self.run_pending(action);
-                    } else if answer_is_no(&input) {
+                    } else if answer_is_no(&edit.input) {
                         self.message = Some("Canceled".to_string());
                     } else {
                         // Re-ask, like `yes-or-no-p`.
                         self.flash_invalid_answer(
-                            Prompt::Confirm {
+                            Some(emacs::prompt::PromptEdit::new(DiredPromptKind::Confirm {
                                 message,
-                                input: String::new(),
-                                cursor: 0,
                                 action,
-                            },
+                            })),
                             &["yes", "no"],
                         );
                     }
@@ -5451,19 +5164,15 @@ impl App {
     /// The active prompt as (prompt line, cursor column, visible candidate
     /// list, selected index within that list).
     pub fn prompt_view(&self) -> Option<(String, usize, Vec<String>, usize)> {
-        let view = match &self.prompt {
-            Prompt::None => None,
-            Prompt::SwitchBuffer {
-                input,
-                cursor,
-                selected,
-                other_window,
-            } => {
+        let edit = self.prompt.as_ref()?;
+        let (prefix, candidates, selected) = match &edit.kind {
+            DiredPromptKind::SwitchBuffer { other_window } => {
                 let names = self
-                    .switch_candidates(input)
+                    .switch_candidates(&edit.input)
                     .into_iter()
                     .map(|i| self.buffers[i].name.clone())
-                    .collect();
+                    .collect::<Vec<_>>();
+                let selected = edit.selected_index(names.len());
                 let prefix = if *other_window {
                     format!(
                         "Switch to buffer in other window (default {}): ",
@@ -5475,116 +5184,61 @@ impl App {
                         self.previous_buffer_name()
                     )
                 };
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    names,
-                    *selected,
-                ))
+                (prefix, names, selected)
             }
-            Prompt::KillBuffer {
-                input,
-                cursor,
-                selected,
-            } => {
+            DiredPromptKind::KillBuffer => {
                 let names = self
-                    .kill_candidates(input)
+                    .kill_candidates(&edit.input)
                     .into_iter()
                     .map(|i| self.buffers[i].name.clone())
-                    .collect();
-                let prefix = format!("Kill buffer (default {}): ", self.mode_line_name());
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
+                    .collect::<Vec<_>>();
+                let selected = edit.selected_index(names.len());
+                (
+                    format!("Kill buffer (default {}): ", self.mode_line_name()),
                     names,
-                    *selected,
-                ))
+                    selected,
+                )
             }
-            Prompt::FindFile {
-                input,
-                cursor,
-                dired,
-                selected,
-                ..
-            } => {
+            DiredPromptKind::FindFile { dired, .. } => {
                 let prefix = if *dired {
                     "Dired (directory): "
                 } else {
                     "Find file: "
                 };
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    self.file_candidates(input, *dired),
-                    selected.unwrap_or(usize::MAX),
-                ))
+                (
+                    prefix.to_string(),
+                    self.file_candidates(&edit.input, *dired),
+                    edit.selected.unwrap_or(usize::MAX),
+                )
             }
-            Prompt::Rename {
-                input,
-                cursor,
-                selected,
-                copy,
-            } => {
+            DiredPromptKind::Rename { copy } => {
                 let prefix = if *copy { "Copy to: " } else { "Rename to: " };
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    self.file_candidates(input, *copy || self.dired_paths(Mark::Marked).len() > 1),
-                    selected.unwrap_or(usize::MAX),
-                ))
+                (
+                    prefix.to_string(),
+                    self.file_candidates(
+                        &edit.input,
+                        *copy || self.dired_paths(Mark::Marked).len() > 1,
+                    ),
+                    edit.selected.unwrap_or(usize::MAX),
+                )
             }
-            Prompt::CreateDirectory {
-                input,
-                cursor,
-                selected,
-            } => {
-                let prefix = "Create directory: ";
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    self.file_candidates(input, false),
-                    selected.unwrap_or(usize::MAX),
-                ))
-            }
-            Prompt::MarkExtension { input, cursor } => {
-                let prefix = "Mark extension: ";
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    Vec::new(),
-                    0,
-                ))
-            }
-            Prompt::ShellCommand {
-                input,
-                cursor,
-                selected,
-                candidates,
-            } => {
-                let prefix = "Shell command: ";
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    candidates.clone(),
-                    selected.unwrap_or(usize::MAX),
-                ))
-            }
-            Prompt::Confirm {
-                message,
-                input,
-                cursor,
-                ..
-            } => Some((
-                format!("{message}{input}"),
-                message.chars().count() + *cursor,
-                Vec::new(),
-                0,
-            )),
+            DiredPromptKind::CreateDirectory => (
+                "Create directory: ".to_string(),
+                self.file_candidates(&edit.input, false),
+                edit.selected.unwrap_or(usize::MAX),
+            ),
+            DiredPromptKind::MarkExtension => ("Mark extension: ".to_string(), Vec::new(), 0),
+            DiredPromptKind::ShellCommand => (
+                "Shell command: ".to_string(),
+                edit.candidates.clone(),
+                edit.selected.unwrap_or(usize::MAX),
+            ),
+            DiredPromptKind::Confirm { message, .. } => (message.clone(), Vec::new(), 0),
         };
-        view.map(|(prompt, cursor, candidates, selected)| {
-            let (candidates, selected) = visible_candidates(candidates, selected);
-            (prompt, cursor, candidates, selected)
-        })
+        let (prompt, cursor, candidates, selected) =
+            emacs::prompt::view(&prefix, edit, candidates, selected);
+        let (candidates, selected) = visible_candidates(candidates, selected);
+        Some((prompt, cursor, candidates, selected))
     }
 
     fn previous_buffer_name(&self) -> String {
@@ -5934,7 +5588,7 @@ impl App {
         if self.confirm_flash.is_some() {
             self.resume_confirm();
         }
-        if !matches!(self.prompt, Prompt::None) {
+        if self.prompt.is_some() {
             let filtered: String = text.chars().filter(|c| *c != '\r').collect();
             self.prompt_insert_str(&filtered);
             self.kill_ring.push(&filtered, false);
@@ -6265,6 +5919,7 @@ fn paste_char(key: &KeyEvent) -> Option<char> {
 /// Move a `FindFile` candidate selection: `None` means "use the typed input".
 /// The first Up from no selection lands on the last candidate, the first Down
 /// on the first.
+#[cfg(test)]
 fn select_move(selected: Option<usize>, count: usize, delta: isize) -> Option<usize> {
     if count == 0 {
         return None;
@@ -6750,16 +6405,9 @@ mod tests {
     fn switch_to_scratch_in_other_window(app: &mut App) {
         ctrl_x(app, '4');
         press(app, 'b');
-        if let Prompt::SwitchBuffer {
-            input,
-            cursor,
-            selected,
-            ..
-        } = &mut app.prompt
-        {
-            *input = "*scratch*".to_string();
-            *cursor = input.chars().count();
-            *selected = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.set_input("*scratch*");
+            edit.selected = Some(0);
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
@@ -6841,35 +6489,56 @@ mod tests {
 
     fn kill_buffer_prompt(app: &mut App, name: &str) {
         ctrl_x(app, 'k');
-        if let Prompt::KillBuffer {
-            input,
-            cursor,
-            selected,
-            ..
-        } = &mut app.prompt
-        {
-            *input = name.to_string();
-            *cursor = input.chars().count();
-            *selected = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.set_input(name);
+            edit.selected = Some(0);
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
 
     fn start_find_prompt(app: &mut App, input: &str) {
-        app.prompt = Prompt::FindFile {
-            input: input.to_string(),
-            cursor: 0,
-            dired: false,
-            other_window: false,
-            selected: None,
-        };
+        let mut edit = emacs::prompt::PromptEdit::with_input(
+            DiredPromptKind::FindFile {
+                dired: false,
+                other_window: false,
+            },
+            input.to_string(),
+        );
+        edit.cursor = 0;
+        app.prompt = Some(edit);
     }
 
     fn prompt_text(app: &App) -> (String, usize) {
-        match &app.prompt {
-            Prompt::FindFile { input, cursor, .. } => (input.clone(), *cursor),
-            _ => panic!("expected the find-file prompt"),
-        }
+        let edit = app.prompt.as_ref().expect("expected a prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::FindFile { .. }));
+        (edit.input.clone(), edit.cursor)
+    }
+
+    fn find_prompt(
+        input: String,
+        cursor: usize,
+        dired: bool,
+        other_window: bool,
+        selected: Option<usize>,
+    ) -> Prompt {
+        let mut edit = emacs::prompt::PromptEdit::with_input(
+            DiredPromptKind::FindFile {
+                dired,
+                other_window,
+            },
+            input,
+        );
+        edit.cursor = cursor;
+        edit.selected = selected;
+        Some(edit)
+    }
+
+    fn rename_prompt(input: String, cursor: usize, selected: Option<usize>, copy: bool) -> Prompt {
+        let mut edit =
+            emacs::prompt::PromptEdit::with_input(DiredPromptKind::Rename { copy }, input);
+        edit.cursor = cursor;
+        edit.selected = selected;
+        Some(edit)
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -7257,27 +6926,17 @@ mod tests {
         ctrl_x(&mut app, '4');
         press(&mut app, 'b');
         assert!(matches!(
-            app.prompt,
-            Prompt::SwitchBuffer {
-                other_window: true,
-                ..
-            }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::SwitchBuffer { other_window: true })
         ));
         assert!(app
             .prompt_view()
             .unwrap()
             .0
             .starts_with("Switch to buffer in other window"));
-        if let Prompt::SwitchBuffer {
-            input,
-            cursor,
-            selected,
-            ..
-        } = &mut app.prompt
-        {
-            *input = "*scratch*".to_string();
-            *cursor = input.chars().count();
-            *selected = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.set_input("*scratch*");
+            edit.selected = Some(0);
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -7333,16 +6992,9 @@ mod tests {
 
         ctrl_x(&mut app, '4');
         press(&mut app, 'b');
-        if let Prompt::SwitchBuffer {
-            input,
-            cursor,
-            selected,
-            ..
-        } = &mut app.prompt
-        {
-            *input = "*scratch*".to_string();
-            *cursor = input.chars().count();
-            *selected = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.set_input("*scratch*");
+            edit.selected = Some(0);
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -7366,21 +7018,20 @@ mod tests {
         ctrl_x(&mut app, '4');
         press(&mut app, 'd');
         assert!(matches!(
-            app.prompt,
-            Prompt::FindFile {
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile {
                 dired: true,
-                other_window: true,
-                ..
-            }
+                other_window: true
+            })
         ));
         assert!(app
             .prompt_view()
             .unwrap()
             .0
             .starts_with("Dired (directory): "));
-        if let Prompt::FindFile { input, cursor, .. } = &mut app.prompt {
-            *input = String::new();
-            *cursor = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input = String::new();
+            edit.cursor = 0;
         }
         type_into_prompt(&mut app, &dir.display().to_string());
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -7408,17 +7059,16 @@ mod tests {
         ctrl_x(&mut app, '4');
         press(&mut app, 'f');
         assert!(matches!(
-            app.prompt,
-            Prompt::FindFile {
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile {
                 dired: false,
-                other_window: true,
-                ..
-            }
+                other_window: true
+            })
         ));
         assert!(app.prompt_view().unwrap().0.starts_with("Find file: "));
-        if let Prompt::FindFile { input, cursor, .. } = &mut app.prompt {
-            *input = String::new();
-            *cursor = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input = String::new();
+            edit.cursor = 0;
         }
         type_into_prompt(&mut app, &file.display().to_string());
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -7446,16 +7096,9 @@ mod tests {
         ctrl_x(&mut app, '3');
         ctrl_x(&mut app, '4');
         press(&mut app, 'b');
-        if let Prompt::SwitchBuffer {
-            input,
-            cursor,
-            selected,
-            ..
-        } = &mut app.prompt
-        {
-            *input = "*scratch*".to_string();
-            *cursor = input.chars().count();
-            *selected = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.set_input("*scratch*");
+            edit.selected = Some(0);
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
@@ -7498,16 +7141,9 @@ mod tests {
 
         ctrl_x(&mut app, '4');
         press(&mut app, 'b');
-        if let Prompt::SwitchBuffer {
-            input,
-            cursor,
-            selected,
-            ..
-        } = &mut app.prompt
-        {
-            *input = "*scratch*".to_string();
-            *cursor = input.chars().count();
-            *selected = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.set_input("*scratch*");
+            edit.selected = Some(0);
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.current().kind, Kind::Scratch);
@@ -7793,7 +7429,10 @@ mod tests {
             Mark::Flagged
         );
         press(&mut app, 'x');
-        assert!(matches!(app.prompt, Prompt::Confirm { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { .. })
+        ));
         type_into_prompt(&mut app, "yes");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -7864,8 +7503,8 @@ mod tests {
         // No marks: `D` asks about the current file by name.
         press(&mut app, 'D');
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. } if message == "Delete a.txt (yes or no) "
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. }) if message == "Delete a.txt (yes or no) "
         ));
         type_into_prompt(&mut app, "yes");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -7921,15 +7560,15 @@ mod tests {
         type_into_prompt(&mut app, "yes");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. } if message == "Recursively delete sub? (yes, no, all, quit) "
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. }) if message == "Recursively delete sub? (yes, no, all, quit) "
         ));
         assert!(sub.join("nested.txt").exists());
 
         // Short answers are rejected with a timed message.
         type_into_prompt(&mut app, "y");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(
             app.message.as_deref(),
             Some("Please answer 'yes' or 'no' or 'all' or 'quit'.")
@@ -7939,8 +7578,8 @@ mod tests {
         // Once the message times out, the question returns.
         app.expire_confirm_flash(Instant::now() + CONFIRM_FLASH);
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete sub? (yes, no, all, quit) "
         ));
         assert!(app.message.is_none());
@@ -7949,7 +7588,7 @@ mod tests {
         type_into_prompt(&mut app, "no");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(sub.join("nested.txt").exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
 
         press(&mut app, 'D');
         type_into_prompt(&mut app, "yes");
@@ -7978,8 +7617,8 @@ mod tests {
         type_into_prompt(&mut app, "yes");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete aaa? (yes, no, all, quit) "
         ));
 
@@ -7987,7 +7626,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!dir.join("aaa").exists());
         assert!(!dir.join("bbb").exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8012,7 +7651,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(dir.join("aaa").exists());
         assert!(dir.join("bbb").exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("OK, canceled"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -8030,7 +7669,7 @@ mod tests {
         type_into_prompt(&mut app, "yes");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!sub.exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8047,19 +7686,21 @@ mod tests {
         // A bare `y` is not an accepted answer: show the choices instead.
         press(&mut app, 'y');
         assert!(dir.join("a.txt").exists());
-        assert!(matches!(app.prompt, Prompt::Confirm { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { .. })
+        ));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(dir.join("a.txt").exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("Please answer 'yes' or 'no'."));
 
         // Typing while the message is visible returns to the prompt with the
         // first keystroke retained.
         press(&mut app, 'y');
-        assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { input, .. } if input == "y"
-        ));
+        let edit = app.prompt.as_ref().expect("expected the confirm prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::Confirm { .. }));
+        assert_eq!(edit.input, "y");
         assert!(app.message.is_none());
         type_into_prompt(&mut app, "es");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -8078,22 +7719,25 @@ mod tests {
 
         press(&mut app, 'd'); // flag a.txt
         press(&mut app, 'x'); // ask
-        assert!(matches!(app.prompt, Prompt::Confirm { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { .. })
+        ));
         ctrl(&mut app, 'g');
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert!(dir.join("a.txt").exists());
         assert!(dir.join("b.txt").exists());
 
         // With no marks, `D` offers the file at point; `no` cancels it.
         press(&mut app, 'D');
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. } if message == "Delete b.txt (yes or no) "
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. }) if message == "Delete b.txt (yes or no) "
         ));
         answer(&mut app, "no");
         assert!(dir.join("a.txt").exists());
         assert!(dir.join("b.txt").exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("Canceled"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -8112,10 +7756,10 @@ mod tests {
         press(&mut app, 'd');
         assert_eq!(app.message.as_deref(), Some("No file on this line"));
         press(&mut app, 'D');
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("No files marked"));
         press(&mut app, 'x');
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(
             app.message.as_deref(),
             Some("No files flagged for deletion")
@@ -8125,10 +7769,10 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert_eq!(app.current().buffer.point().row, 0);
         press(&mut app, 'D');
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("No files marked"));
         press(&mut app, 'x');
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(
             app.message.as_deref(),
             Some("No files flagged for deletion")
@@ -8161,13 +7805,13 @@ mod tests {
         app.dired_goto_name(idx, "victim");
         press(&mut app, 'D');
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. } if message == "Delete victim (yes or no) "
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. }) if message == "Delete victim (yes or no) "
         ));
         answer(&mut app, "yes");
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete victim? (yes, no, all, quit) "
         ));
         answer(&mut app, "yes");
@@ -8182,8 +7826,8 @@ mod tests {
         press(&mut app, 'D');
         answer(&mut app, "yes");
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete hidden-only? (yes, no, all, quit) "
         ));
         assert!(hidden_only.join(".secret").exists());
@@ -8209,23 +7853,23 @@ mod tests {
         press(&mut app, 'x');
         answer(&mut app, "yes");
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete aaa? (yes, no, all, quit) "
         ));
 
         answer(&mut app, "no");
         assert!(dir.join("aaa").join("nested.txt").exists());
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete bbb? (yes, no, all, quit) "
         ));
 
         answer(&mut app, "yes");
         assert!(dir.join("aaa").join("nested.txt").exists());
         assert!(!dir.join("bbb").exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8246,14 +7890,14 @@ mod tests {
         press(&mut app, 'D');
         answer(&mut app, "yes");
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete bbb? (yes, no, all, quit) "
         ));
         answer(&mut app, "yes");
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete ccc? (yes, no, all, quit) "
         ));
         answer(&mut app, "quit");
@@ -8261,7 +7905,7 @@ mod tests {
         assert!(!dir.join("a.txt").exists());
         assert!(!dir.join("bbb").exists());
         assert!(dir.join("ccc").join("nested.txt").exists());
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("OK, canceled"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -8294,7 +7938,7 @@ mod tests {
         press(&mut app, 'x');
         answer(&mut app, "yes");
 
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert!(!file_link.exists());
         assert!(!dir_link.exists());
         assert!(target_file.exists());
@@ -8325,8 +7969,8 @@ mod tests {
         press(&mut app, 'D');
         answer(&mut app, "yes");
         assert!(matches!(
-            &app.prompt,
-            Prompt::Confirm { message, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { message, .. })
                 if message == "Recursively delete victim? (yes, no, all, quit) "
         ));
         answer(&mut app, "yes");
@@ -8399,9 +8043,9 @@ mod tests {
     }
 
     fn clear_prompt_input(app: &mut App) {
-        if let Prompt::FindFile { input, cursor, .. } = &mut app.prompt {
-            input.clear();
-            *cursor = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input.clear();
+            edit.cursor = 0;
         }
     }
 
@@ -8458,12 +8102,15 @@ mod tests {
         let mut app = App::new(Config::default());
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
-        assert!(matches!(app.prompt, Prompt::FindFile { dired: false, .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile { dired: false, .. })
+        ));
 
         // Replace the default input with the absolute path.
-        if let Prompt::FindFile { input, cursor, .. } = &mut app.prompt {
-            *input = String::new();
-            *cursor = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input = String::new();
+            edit.cursor = 0;
         }
         type_into_prompt(&mut app, &path.display().to_string());
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -8533,11 +8180,14 @@ mod tests {
         let mut app = App::new(Config::default());
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
-        assert!(matches!(app.prompt, Prompt::FindFile { dired: true, .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile { dired: true, .. })
+        ));
 
-        if let Prompt::FindFile { input, cursor, .. } = &mut app.prompt {
-            *input = String::new();
-            *cursor = 0;
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input = String::new();
+            edit.cursor = 0;
         }
         type_into_prompt(&mut app, &dir.display().to_string());
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -8556,9 +8206,8 @@ mod tests {
         let mut app = App::new(Config::default());
         app.open_file(file);
         ctrl_x(&mut app, 'd');
-        let Prompt::FindFile { input, .. } = &app.prompt else {
-            panic!("expected the find-file prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected the find-file prompt");
+        let input = &edit.input;
         assert_eq!(
             input,
             &format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR)
@@ -8592,9 +8241,8 @@ mod tests {
         app.switch_to(idx);
 
         ctrl_x(&mut app, 'd');
-        let Prompt::FindFile { input, .. } = &app.prompt else {
-            panic!("expected the find-file prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected the find-file prompt");
+        let input = &edit.input;
         assert_eq!(
             input,
             &format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR)
@@ -8650,9 +8298,9 @@ mod tests {
 
         let mut app = App::new(Config::default());
         ctrl_x(&mut app, 'd');
-        if let Prompt::FindFile { input, cursor, .. } = &mut app.prompt {
-            *input = directory_input(&dir);
-            *cursor = input.chars().count();
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input = directory_input(&dir);
+            edit.cursor = edit.input.chars().count();
         }
         for _ in 0..8 {
             app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -8686,9 +8334,9 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         // Point the prompt at our directory.
-        if let Prompt::FindFile { input, cursor, .. } = &mut app.prompt {
-            *input = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
-            *cursor = input.chars().count();
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
+            edit.cursor = edit.input.chars().count();
         }
         // Only directories are listed (aaa, bbb); files are excluded.
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -8936,7 +8584,10 @@ mod tests {
     fn c_x_b_still_opens_the_switch_prompt() {
         let mut app = App::new(Config::default());
         ctrl_x(&mut app, 'b');
-        assert!(matches!(app.prompt, Prompt::SwitchBuffer { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::SwitchBuffer { .. })
+        ));
         assert!(app.find_buffer("*Buffer List*").is_none());
     }
 
@@ -9422,10 +9073,13 @@ mod tests {
         app.open_dired(dir.clone());
 
         press(&mut app, '+');
-        assert!(matches!(app.prompt, Prompt::CreateDirectory { .. }));
-        if let Prompt::CreateDirectory { input, cursor, .. } = &mut app.prompt {
-            *input = format!("{}{}newdir", dir.display(), std::path::MAIN_SEPARATOR);
-            *cursor = input.chars().count();
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::CreateDirectory)
+        ));
+        if let Some(edit) = app.prompt.as_mut() {
+            edit.input = format!("{}{}newdir", dir.display(), std::path::MAIN_SEPARATOR);
+            edit.cursor = edit.input.chars().count();
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -9494,9 +9148,10 @@ mod tests {
         // `* .` opens the extension prompt, defaulted to the current file's.
         press(&mut app, '*');
         press(&mut app, '.');
-        if let Prompt::MarkExtension { input, cursor } = &mut app.prompt {
-            *input = "txt".to_string();
-            *cursor = input.chars().count();
+        if let Some(edit) = app.prompt.as_mut() {
+            assert!(matches!(edit.kind, DiredPromptKind::MarkExtension));
+            edit.input = "txt".to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the extension prompt");
         }
@@ -9544,11 +9199,12 @@ mod tests {
 
         press(&mut app, 'n'); // move to old.txt
         press(&mut app, 'R');
-        if let Prompt::Rename { input, cursor, .. } = &mut app.prompt {
+        if let Some(edit) = app.prompt.as_mut() {
+            assert!(matches!(edit.kind, DiredPromptKind::Rename { .. }));
             // Start from the current directory plus the current file name.
-            assert_eq!(*input, dir.join("old.txt").display().to_string());
-            *input = "new.txt".to_string();
-            *cursor = input.chars().count();
+            assert_eq!(edit.input, dir.join("old.txt").display().to_string());
+            edit.input = "new.txt".to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the rename prompt");
         }
@@ -9581,19 +9237,16 @@ mod tests {
         press(&mut app, 'm'); // a.txt
         press(&mut app, 'm'); // b.txt
         press(&mut app, 'R');
-        if let Prompt::Rename {
-            input,
-            cursor,
-            copy,
-            ..
-        } = &mut app.prompt
-        {
+        if let Some(edit) = app.prompt.as_mut() {
+            let DiredPromptKind::Rename { copy } = edit.kind else {
+                panic!("expected the rename prompt");
+            };
             // A group rename prompts for a directory, defaulting to the
             // current one.
-            assert!(!*copy);
-            assert_eq!(*input, directory_input(&dir));
-            *input = target.display().to_string();
-            *cursor = input.chars().count();
+            assert!(!copy);
+            assert_eq!(edit.input, directory_input(&dir));
+            edit.input = target.display().to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the rename prompt");
         }
@@ -9619,18 +9272,15 @@ mod tests {
 
         press(&mut app, 'n'); // move to old.txt
         press(&mut app, 'C');
-        if let Prompt::Rename {
-            input,
-            cursor,
-            copy,
-            ..
-        } = &mut app.prompt
-        {
-            assert!(*copy);
+        if let Some(edit) = app.prompt.as_mut() {
+            let DiredPromptKind::Rename { copy } = edit.kind else {
+                panic!("expected the copy prompt");
+            };
+            assert!(copy);
             // Copy prompts for a directory, never a file name.
-            assert_eq!(*input, directory_input(&dir));
-            *input = target.display().to_string();
-            *cursor = input.chars().count();
+            assert_eq!(edit.input, directory_input(&dir));
+            edit.input = target.display().to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the copy prompt");
         }
@@ -9656,10 +9306,11 @@ mod tests {
         press(&mut app, 'm'); // a.txt
         press(&mut app, 'm'); // b.txt
         press(&mut app, 'C');
-        if let Prompt::Rename { input, cursor, .. } = &mut app.prompt {
-            assert_eq!(*input, directory_input(&dir));
-            *input = target.display().to_string();
-            *cursor = input.chars().count();
+        if let Some(edit) = app.prompt.as_mut() {
+            assert!(matches!(edit.kind, DiredPromptKind::Rename { .. }));
+            assert_eq!(edit.input, directory_input(&dir));
+            edit.input = target.display().to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the copy prompt");
         }
@@ -9682,9 +9333,10 @@ mod tests {
         app.open_dired(dir.clone());
 
         press(&mut app, 'C');
-        if let Prompt::Rename { input, cursor, .. } = &mut app.prompt {
-            *input = "missing".to_string();
-            *cursor = input.chars().count();
+        if let Some(edit) = app.prompt.as_mut() {
+            assert!(matches!(edit.kind, DiredPromptKind::Rename { .. }));
+            edit.input = "missing".to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the copy prompt");
         }
@@ -9711,9 +9363,10 @@ mod tests {
         app.open_dired(dir.clone());
 
         press(&mut app, 'C');
-        if let Prompt::Rename { input, cursor, .. } = &mut app.prompt {
-            *input = target.display().to_string();
-            *cursor = input.chars().count();
+        if let Some(edit) = app.prompt.as_mut() {
+            assert!(matches!(edit.kind, DiredPromptKind::Rename { .. }));
+            edit.input = target.display().to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the copy prompt");
         }
@@ -9741,9 +9394,10 @@ mod tests {
         app.open_dired(dir.clone());
 
         press(&mut app, 'C');
-        if let Prompt::Rename { input, cursor, .. } = &mut app.prompt {
-            *input = target.display().to_string();
-            *cursor = input.chars().count();
+        if let Some(edit) = app.prompt.as_mut() {
+            assert!(matches!(edit.kind, DiredPromptKind::Rename { .. }));
+            edit.input = target.display().to_string();
+            edit.cursor = edit.input.chars().count();
         } else {
             panic!("expected the copy prompt");
         }
@@ -10014,7 +9668,10 @@ mod tests {
         let mut app = App::new(Config::default());
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
-        assert!(matches!(app.prompt, Prompt::FindFile { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile { .. })
+        ));
         assert!(app.prefix_echo.is_none());
         assert_ne!(app.message.as_deref(), Some("C-x-"));
     }
@@ -10033,13 +9690,7 @@ mod tests {
         assert_eq!(prompt_text(&app).1, 0);
 
         start_find_prompt(&mut app, "hello world");
-        app.prompt = Prompt::FindFile {
-            input: "hello world".to_string(),
-            cursor: 11,
-            dired: false,
-            other_window: false,
-            selected: None,
-        };
+        app.prompt = find_prompt("hello world".to_string(), 11, false, false, None);
         app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
         assert_eq!(prompt_text(&app), ("hello ".to_string(), 6));
         assert_eq!(app.kill_ring.current().as_deref(), Some("world"));
@@ -10076,39 +9727,25 @@ mod tests {
         let expected = directory_input(&dir.join("beta"));
         let mut app = App::new(Config::default());
 
-        app.prompt = Prompt::FindFile {
-            input: input.clone(),
-            cursor: input.chars().count(),
-            dired: true,
-            other_window: false,
-            selected: Some(1),
-        };
+        app.prompt = find_prompt(input.clone(), input.chars().count(), true, false, Some(1));
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(
             prompt_text(&app),
             (expected.clone(), expected.chars().count())
         );
         assert!(matches!(
-            app.prompt,
-            Prompt::FindFile { selected: None, .. }
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile { .. })
         ));
+        assert!(app.prompt.as_ref().unwrap().selected.is_none());
 
-        app.prompt = Prompt::Rename {
-            input: input.clone(),
-            cursor: input.chars().count(),
-            selected: Some(1),
-            copy: true,
-        };
+        app.prompt = rename_prompt(input.clone(), input.chars().count(), Some(1), true);
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert!(matches!(
-            &app.prompt,
-            Prompt::Rename {
-                input,
-                cursor,
-                selected: None,
-                ..
-            } if *input == expected && *cursor == expected.chars().count()
-        ));
+        let edit = app.prompt.as_ref().expect("expected rename prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::Rename { .. }));
+        assert_eq!(edit.input, expected);
+        assert_eq!(edit.cursor, expected.chars().count());
+        assert!(edit.selected.is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -10123,23 +9760,29 @@ mod tests {
         let input = directory_input(&dir);
         let mut app = App::new(Config::default());
 
-        app.prompt = Prompt::FindFile {
+        app.prompt = find_prompt(
             input,
-            cursor: directory_input(&dir).chars().count(),
-            dired: true,
-            other_window: false,
-            selected: Some(0),
-        };
+            directory_input(&dir).chars().count(),
+            true,
+            false,
+            Some(0),
+        );
         // Tab completes the highlighted directory but does not submit it.
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(prompt_text(&app).0, directory_input(&alpha));
-        assert!(matches!(app.prompt, Prompt::FindFile { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile { .. })
+        ));
 
         // The candidate list now shows alpha's children; pick and complete one.
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(prompt_text(&app).0, directory_input(&alpha.join("inner")));
-        assert!(matches!(app.prompt, Prompt::FindFile { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::FindFile { .. })
+        ));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -10153,13 +9796,7 @@ mod tests {
         let expected = format!("{}alp", input);
         let mut app = App::new(Config::default());
 
-        app.prompt = Prompt::FindFile {
-            input: input.clone(),
-            cursor: input.chars().count(),
-            dired: true,
-            other_window: false,
-            selected: None,
-        };
+        app.prompt = find_prompt(input.clone(), input.chars().count(), true, false, None);
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(
             prompt_text(&app),
@@ -10177,13 +9814,7 @@ mod tests {
         let input = format!("{}a", directory_input(&dir));
         let mut app = App::new(Config::default());
 
-        app.prompt = Prompt::FindFile {
-            input: input.clone(),
-            cursor: input.chars().count(),
-            dired: true,
-            other_window: false,
-            selected: None,
-        };
+        app.prompt = find_prompt(input.clone(), input.chars().count(), true, false, None);
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(prompt_text(&app), (input.clone(), input.chars().count()));
 
@@ -10193,15 +9824,9 @@ mod tests {
     #[test]
     fn prompt_mark_regions_and_exchange() {
         let mut app = App::new(Config::default());
-        app.prompt = Prompt::FindFile {
-            input: "hello world".to_string(),
-            cursor: 11,
-            dired: false,
-            other_window: false,
-            selected: None,
-        };
+        app.prompt = find_prompt("hello world".to_string(), 11, false, false, None);
         ctrl(&mut app, ' ');
-        assert_eq!(app.prompt_mark, Some(11));
+        assert_eq!(app.prompt.as_ref().unwrap().mark, Some(11));
         for _ in 0..5 {
             ctrl(&mut app, 'b');
         }
@@ -10211,16 +9836,10 @@ mod tests {
 
         ctrl(&mut app, 'w');
         assert_eq!(prompt_text(&app), ("hello ".to_string(), 6));
-        assert_eq!(app.prompt_mark, None);
+        assert_eq!(app.prompt.as_ref().unwrap().mark, None);
 
         start_find_prompt(&mut app, "hello");
-        app.prompt = Prompt::FindFile {
-            input: "hello".to_string(),
-            cursor: 5,
-            dired: false,
-            other_window: false,
-            selected: None,
-        };
+        app.prompt = find_prompt("hello".to_string(), 5, false, false, None);
         ctrl(&mut app, ' ');
         for _ in 0..2 {
             ctrl(&mut app, 'b');
@@ -10228,7 +9847,7 @@ mod tests {
         ctrl(&mut app, 'x');
         ctrl(&mut app, 'x');
         assert_eq!(prompt_text(&app), ("hello".to_string(), 5));
-        assert_eq!(app.prompt_mark, Some(3));
+        assert_eq!(app.prompt.as_ref().unwrap().mark, Some(3));
     }
 
     #[test]
@@ -10822,7 +10441,10 @@ mod tests {
         replace_wdired_name(&mut app, "b.txt");
         ctrl(&mut app, 'c');
         ctrl(&mut app, 'c');
-        assert!(matches!(app.prompt, Prompt::Confirm { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { .. })
+        ));
 
         answer(&mut app, "no");
         assert!(app.current().dired_edit.is_some());
@@ -10911,7 +10533,10 @@ mod tests {
     fn m_bang_opens_a_shell_command_prompt() {
         let mut app = App::new(Config::default());
         alt(&mut app, '!');
-        assert!(matches!(app.prompt, Prompt::ShellCommand { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::ShellCommand)
+        ));
     }
 
     #[test]
@@ -10926,15 +10551,12 @@ mod tests {
         type_text(&mut app, "cat al");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
 
-        let Prompt::ShellCommand {
-            input,
-            cursor,
-            selected,
-            candidates,
-        } = &app.prompt
-        else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
         assert_eq!(input, "cat alp");
         assert_eq!(*cursor, input.chars().count());
         assert_eq!(*selected, None);
@@ -10942,15 +10564,12 @@ mod tests {
 
         press(&mut app, 'h');
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand {
-            input,
-            cursor,
-            selected,
-            candidates,
-        } = &app.prompt
-        else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
         assert_eq!(input, "cat alpha.txt ");
         assert_eq!(*cursor, input.chars().count());
         assert_eq!(*selected, None);
@@ -10972,15 +10591,13 @@ mod tests {
         type_text(&mut app, "cat do");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         let completed_dir = format!("cat docs{}", std::path::MAIN_SEPARATOR);
-        let Prompt::ShellCommand {
-            input,
-            cursor,
-            candidates,
-            ..
-        } = &app.prompt
-        else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, &completed_dir);
         assert_eq!(*cursor, completed_dir.chars().count());
         assert_eq!(
@@ -10990,9 +10607,13 @@ mod tests {
 
         type_text(&mut app, "ma");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(
             input,
             &format!("cat docs{}manual.txt ", std::path::MAIN_SEPARATOR)
@@ -11012,20 +10633,25 @@ mod tests {
         alt(&mut app, '!');
         type_text(&mut app, "cat ");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand {
-            input, candidates, ..
-        } = &app.prompt
-        else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "cat ");
         assert_eq!(candidates, &["alpha.txt", "beta.txt"]);
 
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "cat alpha.txt ");
 
         press(&mut app, 'x');
@@ -11033,9 +10659,13 @@ mod tests {
         ctrl(&mut app, 'k');
         type_text(&mut app, "./al");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "./alpha.txt ");
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11054,9 +10684,13 @@ mod tests {
         alt(&mut app, '!');
         type_text(&mut app, "myt");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "mytool.cmd ");
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11072,9 +10706,13 @@ mod tests {
         alt(&mut app, '!');
         type_text(&mut app, "Compress-Ar");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "Compress-Archive ");
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11089,9 +10727,13 @@ mod tests {
 
         alt(&mut app, '!');
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { candidates, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert!(!candidates.is_empty());
         assert!(app.powershell_commands.as_ref().is_some_and(|names| names
             .iter()
@@ -11125,9 +10767,13 @@ mod tests {
         alt(&mut app, '!');
         type_text(&mut app, "Get-ChildItem -Pa");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "Get-ChildItem -Path ");
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11143,9 +10789,13 @@ mod tests {
         alt(&mut app, '!');
         type_text(&mut app, "Get-ChildItem -ErrorAction Si");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "Get-ChildItem -ErrorAction SilentlyContinue ");
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11167,9 +10817,13 @@ mod tests {
         );
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         let expected = format!("Get-ChildItem -Path \"{}", spaced.display());
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, &format!("{expected}\\\""));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11190,20 +10844,25 @@ mod tests {
         alt(&mut app, '!');
         type_text(&mut app, "cat do");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand {
-            input, candidates, ..
-        } = &app.prompt
-        else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "cat docs/");
         assert_eq!(candidates, &["docs/manual.txt"]);
 
         type_text(&mut app, "ma");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "cat docs/manual.txt ");
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11233,12 +10892,13 @@ mod tests {
         alt(&mut app, '!');
         type_text(&mut app, "gre");
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let Prompt::ShellCommand {
-            input, candidates, ..
-        } = &app.prompt
-        else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert!(
             input == "grep " || candidates.iter().any(|candidate| candidate == "grep"),
             "input={input:?} candidates={candidates:?}"
@@ -11296,7 +10956,10 @@ mod tests {
         assert_eq!(app.minibuffer_height(), 5);
 
         alt(&mut app, '!');
-        assert!(matches!(app.prompt, Prompt::ShellCommand { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::ShellCommand)
+        ));
         assert_eq!(app.minibuffer_height(), 1);
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11396,19 +11059,30 @@ mod tests {
         enter_shell_command(&mut app, "echo one");
         wait_for_shell(&mut app);
         alt(&mut app, '!');
-        assert!(matches!(app.prompt, Prompt::ShellCommand { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::ShellCommand)
+        ));
 
         alt(&mut app, 'p');
-        let Prompt::ShellCommand { input, cursor, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert_eq!(input, "echo one");
         assert_eq!(*cursor, input.chars().count());
 
         alt(&mut app, 'n');
-        let Prompt::ShellCommand { input, .. } = &app.prompt else {
-            panic!("expected shell prompt");
-        };
+        let edit = app.prompt.as_ref().expect("expected shell prompt");
+        assert!(matches!(edit.kind, DiredPromptKind::ShellCommand));
+        let input = &edit.input;
+        let cursor = &edit.cursor;
+        let selected = &edit.selected;
+        let candidates = &edit.candidates;
+        let _ = (input, cursor, selected, candidates);
         assert!(input.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
@@ -11496,13 +11170,19 @@ mod tests {
         assert!(app.find_buffer(shell::OUTPUT_BUFFER).is_some());
 
         kill_buffer_prompt(&mut app, shell::OUTPUT_BUFFER);
-        assert!(matches!(app.prompt, Prompt::Confirm { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { .. })
+        ));
         answer(&mut app, "no");
         assert!(app.shell_job.is_some());
         assert!(app.find_buffer(shell::OUTPUT_BUFFER).is_some());
 
         kill_buffer_prompt(&mut app, shell::OUTPUT_BUFFER);
-        assert!(matches!(app.prompt, Prompt::Confirm { .. }));
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(DiredPromptKind::Confirm { .. })
+        ));
         answer(&mut app, "yes");
         assert!(app.shell_job.is_none());
         assert!(app.find_buffer(shell::OUTPUT_BUFFER).is_none());

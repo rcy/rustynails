@@ -193,11 +193,21 @@ impl<K> PromptEdit<K> {
 
     pub fn move_selection(&mut self, count: usize, delta: isize) {
         if count == 0 {
-            self.selected = Some(0);
+            self.selected = None;
             return;
         }
-        let next = self.selected_index(count) as isize + delta;
-        self.selected = Some(next.clamp(0, count as isize - 1) as usize);
+        let last = count - 1;
+        let next = match self.selected {
+            None => {
+                if delta < 0 {
+                    last
+                } else {
+                    0
+                }
+            }
+            Some(selected) => (selected as isize + delta).clamp(0, last as isize) as usize,
+        };
+        self.selected = Some(next);
     }
 
     pub fn selected_index(&self, count: usize) -> usize {
@@ -238,8 +248,8 @@ pub fn view<K>(
     prefix: &str,
     edit: &PromptEdit<K>,
     candidates: Vec<String>,
+    selected: usize,
 ) -> (String, usize, Vec<String>, usize) {
-    let selected = edit.selected_index(candidates.len());
     (
         format!("{prefix}{}", edit.input),
         prefix.chars().count() + edit.cursor,

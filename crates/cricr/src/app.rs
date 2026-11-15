@@ -1505,18 +1505,25 @@ impl App {
         }
     }
 
+    fn start_prompt(
+        &mut self,
+        kind: CricrPromptKind,
+    ) -> emacs::prompt::PromptEdit<CricrPromptKind> {
+        let mut edit = emacs::prompt::PromptEdit::new(kind);
+        edit.selected = Some(0);
+        edit
+    }
+
     fn start_switch_buffer(&mut self) {
-        self.prompt = Some(emacs::prompt::PromptEdit::new(
-            CricrPromptKind::SwitchBuffer,
-        ));
+        self.prompt = Some(self.start_prompt(CricrPromptKind::SwitchBuffer));
     }
 
     fn start_browse_url(&mut self) {
-        self.prompt = Some(emacs::prompt::PromptEdit::new(CricrPromptKind::BrowseUrl));
+        self.prompt = Some(self.start_prompt(CricrPromptKind::BrowseUrl));
     }
 
     fn start_kill_buffer(&mut self) {
-        self.prompt = Some(emacs::prompt::PromptEdit::new(CricrPromptKind::KillBuffer));
+        self.prompt = Some(self.start_prompt(CricrPromptKind::KillBuffer));
     }
 
     /// Buffers matching `input` (case-insensitive substring), most recently
@@ -2073,9 +2080,7 @@ impl App {
 
     fn start_topic(&mut self) {
         let default = self.current().topic.clone().unwrap_or_default();
-        self.prompt = Some(emacs::prompt::PromptEdit::new(CricrPromptKind::Topic {
-            default,
-        }));
+        self.prompt = Some(self.start_prompt(CricrPromptKind::Topic { default }));
     }
 
     fn toggle_ignore_activity(&mut self) {
@@ -2147,7 +2152,8 @@ impl App {
                 (prefix, Vec::new())
             }
         };
-        Some(emacs::prompt::view(&prefix, edit, candidates))
+        let selected = edit.selected_index(candidates.len());
+        Some(emacs::prompt::view(&prefix, edit, candidates, selected))
     }
 
     /// Height of the minibuffer area, expanded to show prompt candidates.

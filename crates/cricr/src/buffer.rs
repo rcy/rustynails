@@ -9,17 +9,7 @@
 use std::sync::Arc;
 
 /// A logical position: a row index and a character column within that row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub struct Pos {
-    pub row: usize,
-    pub col: usize,
-}
-
-impl Pos {
-    pub fn new(row: usize, col: usize) -> Self {
-        Pos { row, col }
-    }
-}
+pub use emacs::buffer::Pos;
 
 /// A minimal, UI-independent color palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

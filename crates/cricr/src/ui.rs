@@ -8,7 +8,7 @@ use ratatui::Frame;
 
 use crate::app::{App, Prompt, Viewport};
 use crate::buffer::{Color, Line, Pos, Style};
-use crate::search::{Search, SearchDirection};
+use emacs::search::{Search, SearchDirection};
 
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
     let minibuffer = app.minibuffer_height().max(1);

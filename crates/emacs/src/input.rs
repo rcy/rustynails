@@ -1,4 +1,4 @@
-//! Input history ring, used by the minibuffer prompts.
+//! Input history ring, used by the minibuffer prompts and chat input.
 
 const MAX: usize = 1024;
 
@@ -86,5 +86,15 @@ mod tests {
         h.push("a");
         assert_eq!(h.prev("x"), Some("a".into()));
         assert_eq!(h.next(), Some("x".into()));
+    }
+
+    #[test]
+    fn reset_navigation_starts_from_the_newest_entry() {
+        let mut h = History::default();
+        h.push("one");
+        h.push("two");
+        assert_eq!(h.prev("draft"), Some("two".into()));
+        h.reset_navigation();
+        assert_eq!(h.prev("other"), Some("two".into()));
     }
 }

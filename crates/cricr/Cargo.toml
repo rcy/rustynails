@@ -17,6 +17,7 @@ chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive"] }
 cricr-irc.workspace = true
 crossterm = "0.29.0"
+emacs.workspace = true
 directories = "6.0.0"
 ratatui = "0.29.0"
 serde = { version = "1.0.229", features = ["derive"] }

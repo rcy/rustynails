@@ -8,7 +8,7 @@ use ratatui::Frame;
 
 use crate::app::{App, Divider, Prompt, SplitAxis, WindowId, WindowTree, WindowView};
 use crate::buffer::{Color, Line, Pos, Style};
-use crate::search::{Search, SearchDirection};
+use emacs::search::{Search, SearchDirection};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.capture_echo_message();

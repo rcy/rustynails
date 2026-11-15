@@ -22,10 +22,10 @@ use crate::buffer::{
 };
 use crate::config::Config;
 use crate::history;
-use crate::input::History;
 use crate::keymap::{self, Action};
-use crate::killring::KillRing;
-use crate::search::{Search, SearchDirection};
+use emacs::input::History;
+use emacs::killring::KillRing;
+use emacs::search::{Search, SearchDirection};
 use crate::theme::Theme;
 
 /// What kind of conversation a buffer represents.

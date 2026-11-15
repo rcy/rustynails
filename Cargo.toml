@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cricr-irc", "crates/cricr", "crates/diredrs"]
+members = ["crates/emacs", "crates/cricr-irc", "crates/cricr", "crates/diredrs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,3 +10,4 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 cricr-irc = { path = "crates/cricr-irc" }
+emacs = { path = "crates/emacs" }

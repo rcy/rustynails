@@ -1,0 +1,9 @@
+//! Shared Emacs-style editor core for the `rust_emacs` programs.
+//!
+//! The modules here are program-agnostic: buffers, key translation, the kill
+//! ring, input history, and incremental-search state.
+
+pub mod buffer;
+pub mod input;
+pub mod killring;
+pub mod search;

@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use unicode_width::UnicodeWidthStr;
 
-use crate::buffer::{transpose_chars_at, transpose_words_at, Buffer, Color, Line, Pos, Style};
+use crate::buffer::{Buffer, Color, Line, Pos, Style};
 use crate::buffer_menu::{BufferMenu, BufferMenuEntry, MenuMark};
 use crate::config::Config;
 use crate::dired::{Dired, Mark, SortKey};
@@ -4810,83 +4810,32 @@ impl App {
         }
     }
 
-    fn prompt_region(&self) -> Option<(usize, usize)> {
-        let mark = self.prompt_mark?;
-        let cursor = self.prompt_cursor_pos()?;
-        Some(if mark <= cursor {
-            (mark, cursor)
-        } else {
-            (cursor, mark)
-        })
-    }
-
     fn prompt_set_mark(&mut self) {
         if let Some(cursor) = self.prompt_cursor_pos() {
-            self.prompt_mark = Some(cursor);
+            emacs::prompt::set_mark(&mut self.prompt_mark, cursor);
             self.message = Some("Mark set".to_string());
         }
     }
 
-    fn prompt_adjust_mark_insert(&mut self, at: usize, len: usize) {
-        if let Some(mark) = &mut self.prompt_mark {
-            if *mark >= at {
-                *mark += len;
-            }
-        }
-    }
-
-    fn prompt_adjust_mark_delete(&mut self, start: usize, end: usize) {
-        if let Some(mark) = self.prompt_mark {
-            self.prompt_mark = Some(if mark <= start {
-                mark
-            } else if mark <= end {
-                start
-            } else {
-                mark - (end - start)
-            });
-        }
-    }
-
-    fn prompt_adjust_mark_replace(&mut self, start: usize, end: usize, new_len: usize) {
-        if let Some(mark) = self.prompt_mark {
-            self.prompt_mark = Some(if mark <= start {
-                mark
-            } else if mark >= end {
-                mark - (end - start) + new_len
-            } else {
-                start + new_len.min(mark - start)
-            });
-        }
-    }
-
     fn prompt_exchange_point_and_mark(&mut self) {
-        let Some(mark) = self.prompt_mark else {
+        if self.prompt_mark.is_none() || self.prompt_cursor_pos().is_none() {
             return;
-        };
-        let Some(cursor) = self.prompt_cursor_pos() else {
-            return;
-        };
-        self.prompt_mark = Some(cursor);
-        self.prompt_edit(|_, cursor| *cursor = mark);
+        }
+        let mut mark = self.prompt_mark;
+        if self
+            .prompt_edit(|_, cursor| emacs::prompt::exchange_point_and_mark(cursor, &mut mark))
+            .is_some()
+        {
+            self.prompt_mark = mark;
+        }
     }
 
     fn prompt_kill_region(&mut self, prev: LastCommand) {
-        let Some((start, end)) = self.prompt_region() else {
-            return;
-        };
-        if start == end {
-            return;
-        }
-        let killed = self.prompt_edit(|input, cursor| {
-            let from = char_to_byte(input, start);
-            let to = char_to_byte(input, end);
-            let text = input[from..to].to_string();
-            input.replace_range(from..to, "");
-            *cursor = start;
-            text
-        });
-        if let Some(killed) = killed {
-            self.prompt_mark = None;
+        let mut mark = self.prompt_mark;
+        let killed = self
+            .prompt_edit(|input, cursor| emacs::prompt::kill_region(input, cursor, &mut mark));
+        self.prompt_mark = mark;
+        if let Some(Some(killed)) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
             self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
@@ -4894,17 +4843,13 @@ impl App {
     }
 
     fn prompt_copy_region(&mut self, prev: LastCommand) {
-        let Some((start, end)) = self.prompt_region() else {
+        let Some(cursor) = self.prompt_cursor_pos() else {
             return;
         };
-        if start == end {
-            return;
-        }
-        let text = self.prompt_edit(|input, _| {
-            let from = char_to_byte(input, start);
-            let to = char_to_byte(input, end);
-            input[from..to].to_string()
-        });
+        let mark = self.prompt_mark;
+        let text = self
+            .prompt_edit(|input, _| emacs::prompt::copy_region(input, cursor, mark))
+            .flatten();
         if let Some(text) = text {
             self.kill_new(&text, prev == LastCommand::Kill);
             self.last_command = LastCommand::Kill;
@@ -4996,115 +4941,72 @@ impl App {
         if text.is_empty() {
             return;
         }
+        let mut mark = self.prompt_mark;
         let inserted = self.prompt_edit(|input, cursor| {
-            let idx = (*cursor).min(input.chars().count());
-            input.insert_str(char_to_byte(input, idx), text);
-            let len = text.chars().count();
-            *cursor = idx + len;
-            (idx, len)
+            emacs::prompt::insert(input, cursor, &mut mark, text);
         });
-        if let Some((idx, len)) = inserted {
-            self.prompt_adjust_mark_insert(idx, len);
+        self.prompt_mark = mark;
+        if inserted.is_some() {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_delete_backward(&mut self) {
+        let mut mark = self.prompt_mark;
         let removed = self.prompt_edit(|input, cursor| {
-            if *cursor > 0 {
-                let start_char = *cursor - 1;
-                let end_char = *cursor;
-                let start = char_to_byte(input, start_char);
-                let end = char_to_byte(input, end_char);
-                input.replace_range(start..end, "");
-                *cursor = start_char;
-                Some((start_char, end_char))
-            } else {
-                None
-            }
+            emacs::prompt::delete_backward(input, cursor, &mut mark)
         });
-        if let Some(Some((start, end))) = removed {
-            self.prompt_adjust_mark_delete(start, end);
+        self.prompt_mark = mark;
+        if removed.flatten().is_some() {
             self.prompt_reset_selection();
         }
     }
 
     fn prompt_delete_forward(&mut self) {
+        let mut mark = self.prompt_mark;
         let removed = self.prompt_edit(|input, cursor| {
-            if *cursor < input.chars().count() {
-                let start_char = *cursor;
-                let end_char = *cursor + 1;
-                let start = char_to_byte(input, start_char);
-                let end = char_to_byte(input, end_char);
-                input.replace_range(start..end, "");
-                Some((start_char, end_char))
-            } else {
-                None
-            }
+            emacs::prompt::delete_forward(input, cursor, &mut mark)
         });
-        if let Some(Some((start, end))) = removed {
-            self.prompt_adjust_mark_delete(start, end);
+        self.prompt_mark = mark;
+        if removed.flatten().is_some() {
             self.prompt_reset_selection();
         }
     }
 
     fn prompt_transpose_chars(&mut self) {
-        if self
-            .prompt_edit(|input, cursor| {
-                let mut chars: Vec<char> = input.chars().collect();
-                if let Some(new_cursor) = transpose_chars_at(&mut chars, *cursor) {
-                    *input = chars.into_iter().collect();
-                    *cursor = new_cursor;
-                }
-            })
-            .is_some()
-        {
+        let changed =
+            self.prompt_edit(|input, cursor| emacs::prompt::transpose_chars(input, cursor));
+        if changed == Some(true) {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_transpose_words(&mut self) {
-        if self
-            .prompt_edit(|input, cursor| {
-                let mut chars: Vec<char> = input.chars().collect();
-                if let Some(new_cursor) = transpose_words_at(&mut chars, *cursor) {
-                    *input = chars.into_iter().collect();
-                    *cursor = new_cursor;
-                }
-            })
-            .is_some()
-        {
+        let changed =
+            self.prompt_edit(|input, cursor| emacs::prompt::transpose_words(input, cursor));
+        if changed == Some(true) {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_forward_word(&mut self) {
-        self.prompt_edit(|input, cursor| *cursor = word_forward(input, *cursor));
+        self.prompt_edit(|input, cursor| emacs::prompt::forward_word(input, cursor));
     }
 
     fn prompt_backward_word(&mut self) {
-        self.prompt_edit(|input, cursor| *cursor = word_backward(input, *cursor));
+        self.prompt_edit(|input, cursor| emacs::prompt::backward_word(input, cursor));
     }
 
     fn prompt_backward_kill_word(&mut self, prev: LastCommand) {
+        let mut mark = self.prompt_mark;
         let killed = self.prompt_edit(|input, cursor| {
-            let end = (*cursor).min(input.chars().count());
-            let start = word_backward(input, end);
-            if start == end {
-                return None;
-            }
-            let from = char_to_byte(input, start);
-            let to = char_to_byte(input, end);
-            let text = input[from..to].to_string();
-            input.replace_range(from..to, "");
-            *cursor = start;
-            Some((start, end, text))
+            emacs::prompt::backward_kill_word(input, cursor, &mut mark)
         });
-        if let Some(Some((start, end, text))) = killed {
-            self.prompt_adjust_mark_delete(start, end);
+        self.prompt_mark = mark;
+        if let Some(Some(text)) = killed {
             self.kill_new(&text, prev == LastCommand::Kill);
             self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
@@ -5112,20 +5014,11 @@ impl App {
     }
 
     fn prompt_kill_word(&mut self, prev: LastCommand) {
-        let killed = self.prompt_edit(|input, cursor| {
-            let start = (*cursor).min(input.chars().count());
-            let end = word_forward(input, start);
-            if start == end {
-                return None;
-            }
-            let from = char_to_byte(input, start);
-            let to = char_to_byte(input, end);
-            let text = input[from..to].to_string();
-            input.replace_range(from..to, "");
-            Some((start, end, text))
-        });
-        if let Some(Some((start, end, text))) = killed {
-            self.prompt_adjust_mark_delete(start, end);
+        let mut mark = self.prompt_mark;
+        let killed = self
+            .prompt_edit(|input, cursor| emacs::prompt::kill_word(input, cursor, &mut mark));
+        self.prompt_mark = mark;
+        if let Some(Some(text)) = killed {
             self.kill_new(&text, prev == LastCommand::Kill);
             self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
@@ -5133,71 +5026,35 @@ impl App {
     }
 
     fn prompt_case_word(&mut self, up: bool) {
+        let mut mark = self.prompt_mark;
         let changed = self.prompt_edit(|input, cursor| {
-            let chars: Vec<char> = input.chars().collect();
-            let mut start = (*cursor).min(chars.len());
-            while start < chars.len() && !is_word_char(chars[start]) {
-                start += 1;
-            }
-            if start == chars.len() {
-                *cursor = start;
-                return None;
-            }
-            let mut end = start;
-            while end < chars.len() && is_word_char(chars[end]) {
-                end += 1;
-            }
-            let transform = |c: char| {
-                if up {
-                    c.to_uppercase().collect::<String>()
-                } else {
-                    c.to_lowercase().collect::<String>()
-                }
-            };
-            let changed: String = chars[start..end].iter().map(|c| transform(*c)).collect();
-            let new_len = changed.chars().count();
-            let mut out: Vec<char> = chars[..start].to_vec();
-            out.extend(changed.chars());
-            out.extend_from_slice(&chars[end..]);
-            *input = out.into_iter().collect();
-            *cursor = start + new_len;
-            Some((start, end, new_len))
+            emacs::prompt::case_word(input, cursor, &mut mark, up)
         });
-        if let Some(Some((start, end, new_len))) = changed {
-            self.prompt_adjust_mark_replace(start, end, new_len);
+        self.prompt_mark = mark;
+        if changed.flatten().is_some() {
             self.prompt_reset_selection();
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_move_cursor(&mut self, delta: isize) {
-        self.prompt_edit(|input, cursor| {
-            let len = input.chars().count();
-            *cursor = (*cursor as isize + delta).clamp(0, len as isize) as usize;
-        });
+        self.prompt_edit(|input, cursor| emacs::prompt::move_cursor(input, cursor, delta));
     }
 
     fn prompt_cursor_start(&mut self) {
-        self.prompt_edit(|_, cursor| *cursor = 0);
+        self.prompt_edit(|_, cursor| emacs::prompt::cursor_start(cursor));
     }
 
     fn prompt_cursor_end(&mut self) {
-        self.prompt_edit(|input, cursor| *cursor = input.chars().count());
+        self.prompt_edit(|input, cursor| emacs::prompt::cursor_end(input, cursor));
     }
 
     fn prompt_kill_line(&mut self, prev: LastCommand) {
-        let killed = self.prompt_edit(|input, cursor| {
-            let start = (*cursor).min(input.chars().count());
-            let at = char_to_byte(input, start);
-            let killed = input[at..].to_string();
-            if killed.is_empty() {
-                return None;
-            }
-            input.truncate(at);
-            Some((start, start + killed.chars().count(), killed))
-        });
-        if let Some(Some((start, end, killed))) = killed {
-            self.prompt_adjust_mark_delete(start, end);
+        let mut mark = self.prompt_mark;
+        let killed = self
+            .prompt_edit(|input, cursor| emacs::prompt::kill_line(input, cursor, &mut mark));
+        self.prompt_mark = mark;
+        if let Some(Some(killed)) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
             self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
@@ -5209,15 +5066,14 @@ impl App {
             Some(text) => text,
             None => return,
         };
+        let mut mark = self.prompt_mark;
         let inserted = self.prompt_edit(|input, cursor| {
-            let idx = (*cursor).min(input.chars().count());
-            input.insert_str(char_to_byte(input, idx), &text);
-            let len = text.chars().count();
-            *cursor = idx + len;
-            (idx, idx + len)
+            let start = (*cursor).min(input.chars().count());
+            emacs::prompt::insert(input, cursor, &mut mark, &text);
+            (start, start + text.chars().count())
         });
+        self.prompt_mark = mark;
         if let Some((start, end)) = inserted {
-            self.prompt_adjust_mark_insert(start, end - start);
             self.prompt_last_yank = Some((start, end));
             self.prompt_reset_selection();
             self.last_command = LastCommand::Yank;
@@ -5235,12 +5091,9 @@ impl App {
             return;
         };
         let replaced = self.prompt_edit(|input, cursor| {
-            let from = char_to_byte(input, start);
-            let to = char_to_byte(input, end);
-            input.replace_range(from..to, &text);
-            let len = text.chars().count();
-            *cursor = start + len;
-            (start, start + len)
+            let (start, end) = emacs::prompt::replace_range(input, start, end, &text);
+            *cursor = end;
+            (start, end)
         });
         if let Some((start, end)) = replaced {
             self.prompt_mark = None;
@@ -7019,36 +6872,6 @@ fn isearch_motion(key: KeyEvent) -> bool {
             | PageUp
             | PageDown
     )
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// The char index just past the next word from `start`.
-fn word_forward(text: &str, start: usize) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let mut idx = start.min(chars.len());
-    while idx < chars.len() && !is_word_char(chars[idx]) {
-        idx += 1;
-    }
-    while idx < chars.len() && is_word_char(chars[idx]) {
-        idx += 1;
-    }
-    idx
-}
-
-/// The char index at the start of the word before `start`.
-fn word_backward(text: &str, start: usize) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let mut idx = start.min(chars.len());
-    while idx > 0 && !is_word_char(chars[idx - 1]) {
-        idx -= 1;
-    }
-    while idx > 0 && is_word_char(chars[idx - 1]) {
-        idx -= 1;
-    }
-    idx
 }
 
 fn step_point(pos: Pos, direction: SearchDirection) -> Pos {

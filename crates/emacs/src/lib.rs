@@ -7,6 +7,7 @@ pub mod buffer;
 pub mod input;
 pub mod keymap;
 pub mod killring;
+pub mod prompt;
 pub mod search;
 pub mod theme;
 pub mod ui;

@@ -205,6 +205,200 @@ impl emacs::registry::BufferHost for App {
     }
 }
 
+impl emacs::prompt::PromptHost for App {
+    fn prompt_take_quoted(&mut self) -> bool {
+        if self.quoted {
+            self.quoted = false;
+            self.message = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prompt_set_quoted(&mut self, quoted: bool) {
+        self.quoted = quoted;
+    }
+
+    fn prompt_start_echo(&mut self, hint: &str) {
+        self.start_echo(hint);
+    }
+
+    fn prompt_cx(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|edit| edit.cx)
+    }
+
+    fn prompt_set_cx(&mut self, cx: bool) {
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.cx = cx;
+        }
+    }
+
+    fn prompt_candidate_count(&self) -> usize {
+        let Some(edit) = self.prompt.as_ref() else {
+            return 0;
+        };
+        match &edit.kind {
+            DiredPromptKind::SwitchBuffer { .. } => self.switch_candidates(&edit.input).len(),
+            DiredPromptKind::KillBuffer => self.kill_candidates(&edit.input).len(),
+            DiredPromptKind::FindFile { dired, .. } => {
+                self.file_candidates(&edit.input, *dired).len()
+            }
+            DiredPromptKind::Rename { copy } => self
+                .file_candidates(
+                    &edit.input,
+                    *copy || self.dired_paths(Mark::Marked).len() > 1,
+                )
+                .len(),
+            DiredPromptKind::CreateDirectory => self.file_candidates(&edit.input, false).len(),
+            DiredPromptKind::ShellCommand => edit.candidates.len(),
+            DiredPromptKind::MarkExtension | DiredPromptKind::Confirm { .. } => 0,
+        }
+    }
+
+    fn prompt_move_selection(&mut self, count: usize, delta: isize) {
+        App::prompt_move(self, count, delta);
+    }
+
+    fn prompt_cancel(&mut self) {
+        App::cancel_prompt(self);
+    }
+
+    fn prompt_abort(&mut self) {
+        App::cancel_prompt(self);
+    }
+
+    fn prompt_commit(&mut self) {
+        App::commit_prompt(self);
+    }
+
+    fn prompt_complete(&mut self) {
+        App::prompt_complete(self);
+    }
+
+    fn prompt_last_command(&self) -> LastCommand {
+        self.last_command
+    }
+
+    fn prompt_set_last_command(&mut self, command: LastCommand) {
+        self.last_command = command;
+    }
+
+    fn prompt_reset_dabbrev(&mut self) {
+        self.dabbrev = None;
+    }
+
+    fn prompt_reset_history_navigation(&mut self) {
+        self.history.reset_navigation();
+        self.file_history.reset_navigation();
+        self.shell_history.reset_navigation();
+    }
+
+    fn prompt_insert(&mut self, c: char) {
+        App::prompt_insert(self, c);
+    }
+
+    fn prompt_insert_str(&mut self, text: &str) {
+        App::prompt_insert_str(self, text);
+    }
+
+    fn prompt_delete_backward(&mut self) {
+        App::prompt_delete_backward(self);
+    }
+
+    fn prompt_delete_forward(&mut self) {
+        App::prompt_delete_forward(self);
+    }
+
+    fn prompt_move_cursor(&mut self, delta: isize) {
+        App::prompt_move_cursor(self, delta);
+    }
+
+    fn prompt_cursor_start(&mut self) {
+        App::prompt_cursor_start(self);
+    }
+
+    fn prompt_cursor_end(&mut self) {
+        App::prompt_cursor_end(self);
+    }
+
+    fn prompt_backward_word(&mut self) {
+        App::prompt_backward_word(self);
+    }
+
+    fn prompt_forward_word(&mut self) {
+        App::prompt_forward_word(self);
+    }
+
+    fn prompt_upcase_word(&mut self) {
+        App::prompt_case_word(self, true);
+    }
+
+    fn prompt_downcase_word(&mut self) {
+        App::prompt_case_word(self, false);
+    }
+
+    fn prompt_capitalize_word(&mut self) {
+        if App::prompt_edit(self, |edit| edit.capitalize_word()) == Some(true) {
+            self.last_command = LastCommand::Other;
+        }
+    }
+
+    fn prompt_transpose_chars(&mut self) {
+        App::prompt_transpose_chars(self);
+    }
+
+    fn prompt_transpose_words(&mut self) {
+        App::prompt_transpose_words(self);
+    }
+
+    fn prompt_backward_kill_word(&mut self, prev: LastCommand) {
+        App::prompt_backward_kill_word(self, prev);
+    }
+
+    fn prompt_kill_word(&mut self, prev: LastCommand) {
+        App::prompt_kill_word(self, prev);
+    }
+
+    fn prompt_kill_line(&mut self, prev: LastCommand) {
+        App::prompt_kill_line(self, prev);
+    }
+
+    fn prompt_set_mark(&mut self) {
+        App::prompt_set_mark(self);
+    }
+
+    fn prompt_kill_region(&mut self, prev: LastCommand) {
+        App::prompt_kill_region(self, prev);
+    }
+
+    fn prompt_copy_region(&mut self, prev: LastCommand) {
+        App::prompt_copy_region(self, prev);
+    }
+
+    fn prompt_yank(&mut self) {
+        App::prompt_yank(self);
+    }
+
+    fn prompt_yank_pop(&mut self, prev: LastCommand) {
+        App::prompt_yank_pop(self, prev);
+    }
+
+    fn prompt_history_prev(&mut self) {
+        App::prompt_history_prev(self);
+    }
+
+    fn prompt_history_next(&mut self) {
+        App::prompt_history_next(self);
+    }
+
+    fn prompt_dabbrev_expand(&mut self) {}
+
+    fn prompt_exchange_point_and_mark(&mut self) {
+        App::prompt_exchange_point_and_mark(self);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DiredEdit {
     /// The original listing, restored when changes are aborted.
@@ -4576,119 +4770,7 @@ impl App {
     }
 
     fn handle_prompt_key(&mut self, key: KeyEvent) {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        if self.quoted {
-            self.quoted = false;
-            self.message = Option::None;
-            if let KeyCode::Char(c) = key.code {
-                self.prompt_insert(c);
-            } else if key.code == KeyCode::Tab {
-                self.prompt_insert('\t');
-            }
-            return;
-        }
-        if self.prompt.as_ref().is_some_and(|edit| edit.cx) {
-            if let Some(edit) = self.prompt.as_mut() {
-                edit.cx = false;
-            }
-            if key.code == KeyCode::Esc {
-                self.cancel_prompt();
-            } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                && key.code == KeyCode::Char('x')
-            {
-                self.prompt_exchange_point_and_mark();
-            }
-            return;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
-            if let Some(edit) = self.prompt.as_mut() {
-                edit.cx = true;
-            }
-            return;
-        }
-        match key.code {
-            KeyCode::Esc => {
-                self.cancel_prompt();
-                return;
-            }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.cancel_prompt();
-                return;
-            }
-            KeyCode::Enter => {
-                self.commit_prompt();
-                return;
-            }
-            KeyCode::Tab => {
-                self.prompt_complete();
-                return;
-            }
-            _ => {}
-        }
-        let count = match self.prompt.as_ref() {
-            Some(edit) => match &edit.kind {
-                DiredPromptKind::SwitchBuffer { .. } => self.switch_candidates(&edit.input).len(),
-                DiredPromptKind::KillBuffer => self.kill_candidates(&edit.input).len(),
-                DiredPromptKind::FindFile { dired, .. } => {
-                    self.file_candidates(&edit.input, *dired).len()
-                }
-                DiredPromptKind::Rename { copy } => self
-                    .file_candidates(
-                        &edit.input,
-                        *copy || self.dired_paths(Mark::Marked).len() > 1,
-                    )
-                    .len(),
-                DiredPromptKind::CreateDirectory => self.file_candidates(&edit.input, false).len(),
-                DiredPromptKind::ShellCommand => edit.candidates.len(),
-                DiredPromptKind::MarkExtension | DiredPromptKind::Confirm { .. } => 0,
-            },
-            _ => 0,
-        };
-        use Action::*;
-        let action = keymap::translate(key);
-        if action != DabbrevExpand {
-            self.dabbrev = Option::None;
-        }
-        if !matches!(action, HistoryPrev | HistoryNext) {
-            self.history.reset_navigation();
-            self.file_history.reset_navigation();
-            self.shell_history.reset_navigation();
-        }
-        let prev = self.last_command;
-        self.last_command = LastCommand::Other;
-        match action {
-            Abort => self.cancel_prompt(),
-            SelfInsert(c) => self.prompt_insert(c),
-            DeleteBackward => self.prompt_delete_backward(),
-            DeleteForward => self.prompt_delete_forward(),
-            BackwardChar => self.prompt_move_cursor(-1),
-            ForwardChar => self.prompt_move_cursor(1),
-            ForwardWord => self.prompt_forward_word(),
-            BackwardWord => self.prompt_backward_word(),
-            BeginningOfLine | BeginningOfBuffer => self.prompt_cursor_start(),
-            EndOfLine | EndOfBuffer => self.prompt_cursor_end(),
-            UpcaseWord => self.prompt_case_word(true),
-            DowncaseWord => self.prompt_case_word(false),
-            TransposeChars => self.prompt_transpose_chars(),
-            TransposeWords => self.prompt_transpose_words(),
-            BackwardKillWord => self.prompt_backward_kill_word(prev),
-            KillWord => self.prompt_kill_word(prev),
-            KillLine => self.prompt_kill_line(prev),
-            SetMark => self.prompt_set_mark(),
-            KillRegion => self.prompt_kill_region(prev),
-            CopyRegion => self.prompt_copy_region(prev),
-            Yank => self.prompt_yank(),
-            YankPop => self.prompt_yank_pop(prev),
-            QuotedInsert => {
-                self.quoted = true;
-                self.start_echo("C-q-");
-            }
-            PrevLine => self.prompt_move(count, -1),
-            NextLine => self.prompt_move(count, 1),
-            HistoryPrev => self.prompt_history_prev(),
-            HistoryNext => self.prompt_history_next(),
-            _ => {}
-        }
+        emacs::prompt::handle_key(self, key);
     }
 
     fn commit_prompt(&mut self) {

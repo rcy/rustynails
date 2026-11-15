@@ -4,6 +4,165 @@
 //! prompt's input string and cursor, independent of what the prompt means.
 //! Programs keep their own prompt kinds and decide what `RET` does.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::keymap::{self, Action};
+use crate::state::LastCommand;
+
+/// The program-side hooks needed to route keys through an active prompt.
+pub trait PromptHost {
+    /// Consume the quoted-insert flag, if set.
+    fn prompt_take_quoted(&mut self) -> bool;
+    fn prompt_set_quoted(&mut self, quoted: bool);
+    fn prompt_start_echo(&mut self, hint: &str);
+
+    fn prompt_cx(&self) -> bool;
+    fn prompt_set_cx(&mut self, cx: bool);
+
+    fn prompt_candidate_count(&self) -> usize;
+    fn prompt_move_selection(&mut self, count: usize, delta: isize);
+
+    fn prompt_cancel(&mut self);
+    fn prompt_abort(&mut self);
+    fn prompt_commit(&mut self);
+    fn prompt_enter_blocked(&self) -> bool {
+        false
+    }
+    fn prompt_complete(&mut self);
+
+    fn prompt_last_command(&self) -> LastCommand;
+    fn prompt_set_last_command(&mut self, command: LastCommand);
+    fn prompt_reset_dabbrev(&mut self);
+    fn prompt_reset_history_navigation(&mut self);
+
+    fn prompt_insert(&mut self, c: char);
+    fn prompt_insert_str(&mut self, text: &str);
+    fn prompt_delete_backward(&mut self);
+    fn prompt_delete_forward(&mut self);
+    fn prompt_move_cursor(&mut self, delta: isize);
+    fn prompt_cursor_start(&mut self);
+    fn prompt_cursor_end(&mut self);
+    fn prompt_backward_word(&mut self);
+    fn prompt_forward_word(&mut self);
+    fn prompt_upcase_word(&mut self);
+    fn prompt_downcase_word(&mut self);
+    fn prompt_capitalize_word(&mut self);
+    fn prompt_transpose_chars(&mut self);
+    fn prompt_transpose_words(&mut self);
+    fn prompt_backward_kill_word(&mut self, prev: LastCommand);
+    fn prompt_kill_word(&mut self, prev: LastCommand);
+    fn prompt_kill_line(&mut self, prev: LastCommand);
+    fn prompt_set_mark(&mut self);
+    fn prompt_kill_region(&mut self, prev: LastCommand);
+    fn prompt_copy_region(&mut self, prev: LastCommand);
+    fn prompt_yank(&mut self);
+    fn prompt_yank_pop(&mut self, prev: LastCommand);
+    fn prompt_history_prev(&mut self);
+    fn prompt_history_next(&mut self);
+    fn prompt_dabbrev_expand(&mut self);
+    fn prompt_dabbrev_complete(&mut self) {}
+    fn prompt_recenter(&mut self) {}
+    fn prompt_exchange_point_and_mark(&mut self);
+}
+
+/// Route one key to an active prompt.
+pub fn handle_key<H: PromptHost + ?Sized>(host: &mut H, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if host.prompt_take_quoted() {
+        match key.code {
+            KeyCode::Char(c) => host.prompt_insert(c),
+            KeyCode::Tab => host.prompt_insert('\t'),
+            _ => {}
+        }
+        return;
+    }
+    if host.prompt_cx() {
+        host.prompt_set_cx(false);
+        if key.code == KeyCode::Esc {
+            host.prompt_cancel();
+        } else if ctrl && key.code == KeyCode::Char('x') {
+            host.prompt_exchange_point_and_mark();
+        }
+        return;
+    }
+    if ctrl && key.code == KeyCode::Char('x') {
+        host.prompt_set_cx(true);
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            host.prompt_cancel();
+            return;
+        }
+        KeyCode::Char('c') if ctrl => {
+            host.prompt_cancel();
+            return;
+        }
+        KeyCode::Enter => {
+            if !host.prompt_enter_blocked() {
+                host.prompt_commit();
+            }
+            return;
+        }
+        KeyCode::Tab => {
+            host.prompt_complete();
+            return;
+        }
+        _ => {}
+    }
+
+    let count = host.prompt_candidate_count();
+    let action = keymap::translate(key);
+    if action != Action::DabbrevExpand {
+        host.prompt_reset_dabbrev();
+    }
+    if !matches!(action, Action::HistoryPrev | Action::HistoryNext) {
+        host.prompt_reset_history_navigation();
+    }
+    let prev = host.prompt_last_command();
+    host.prompt_set_last_command(LastCommand::Other);
+
+    use Action::*;
+    match action {
+        Abort => host.prompt_abort(),
+        SelfInsert(c) => host.prompt_insert(c),
+        DeleteBackward => host.prompt_delete_backward(),
+        DeleteForward => host.prompt_delete_forward(),
+        BackwardChar => host.prompt_move_cursor(-1),
+        ForwardChar => host.prompt_move_cursor(1),
+        BeginningOfLine | BeginningOfBuffer => host.prompt_cursor_start(),
+        EndOfLine | EndOfBuffer => host.prompt_cursor_end(),
+        BackwardWord => host.prompt_backward_word(),
+        ForwardWord => host.prompt_forward_word(),
+        UpcaseWord => host.prompt_upcase_word(),
+        DowncaseWord => host.prompt_downcase_word(),
+        CapitalizeWord => host.prompt_capitalize_word(),
+        TransposeChars => host.prompt_transpose_chars(),
+        TransposeWords => host.prompt_transpose_words(),
+        DabbrevExpand => host.prompt_dabbrev_expand(),
+        DabbrevComplete => host.prompt_dabbrev_complete(),
+        BackwardKillWord => host.prompt_backward_kill_word(prev),
+        KillWord => host.prompt_kill_word(prev),
+        KillLine => host.prompt_kill_line(prev),
+        SetMark => host.prompt_set_mark(),
+        KillRegion => host.prompt_kill_region(prev),
+        CopyRegion => host.prompt_copy_region(prev),
+        Yank => host.prompt_yank(),
+        YankPop => host.prompt_yank_pop(prev),
+        QuotedInsert => {
+            host.prompt_set_quoted(true);
+            host.prompt_start_echo("C-q-");
+        }
+        PrevLine => host.prompt_move_selection(count, -1),
+        NextLine => host.prompt_move_selection(count, 1),
+        HistoryPrev => host.prompt_history_prev(),
+        HistoryNext => host.prompt_history_next(),
+        Recenter => host.prompt_recenter(),
+        _ => {}
+    }
+}
+
 /// The shared, editable state of an active minibuffer prompt.
 #[derive(Debug, Clone)]
 pub struct PromptEdit<K> {

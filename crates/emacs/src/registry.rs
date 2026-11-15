@@ -10,6 +10,78 @@ pub trait Named {
     fn name(&self) -> &str;
 }
 
+/// The host state shared by buffer switching and killing.
+pub trait BufferHost {
+    /// Program-specific data carried from `prepare_kill` to `after_remove`.
+    type KillData;
+
+    fn buffer_count(&self) -> usize;
+    fn current_index(&self) -> usize;
+    fn set_current_index(&mut self, idx: usize);
+    fn previous_index(&self) -> usize;
+    fn set_previous_index(&mut self, idx: usize);
+    fn next_visit_stamp(&mut self) -> u64;
+    fn set_last_visited(&mut self, idx: usize, stamp: u64);
+
+    fn before_switch(&mut self, old: usize, new: usize);
+    fn after_switch(&mut self, old: usize, new: usize);
+
+    /// Whether switching to the already-current buffer is a complete no-op.
+    fn revisiting_current_is_noop(&self) -> bool {
+        false
+    }
+
+    /// Validate a kill and collect app-specific data. `Err` is shown in the
+    /// echo area and aborts the kill.
+    fn prepare_kill(&mut self, _idx: usize) -> Result<Self::KillData, String> {
+        Err("Cannot kill this buffer".to_string())
+    }
+
+    fn set_message(&mut self, _message: String) {}
+
+    fn before_remove(&mut self, _idx: usize, _data: &Self::KillData) {}
+    fn remove_entry(&mut self, _idx: usize);
+    fn after_remove(&mut self, _idx: usize, _data: Self::KillData);
+}
+
+/// Switch to buffer `idx`, updating visit order and running the host hooks.
+pub fn switch_to<H: BufferHost + ?Sized>(host: &mut H, idx: usize) {
+    if idx >= host.buffer_count() {
+        return;
+    }
+    let old = host.current_index();
+    if old == idx && host.revisiting_current_is_noop() {
+        return;
+    }
+    if old != idx {
+        host.before_switch(old, idx);
+        host.set_previous_index(old);
+    }
+    host.set_current_index(idx);
+    let stamp = host.next_visit_stamp();
+    host.set_last_visited(idx, stamp);
+    host.after_switch(old, idx);
+}
+
+/// Kill buffer `idx` through the host hooks. Returns false when the host
+/// refused the kill.
+pub fn kill_buffer<H: BufferHost + ?Sized>(host: &mut H, idx: usize) -> bool {
+    if idx >= host.buffer_count() {
+        return false;
+    }
+    let data = match host.prepare_kill(idx) {
+        Ok(data) => data,
+        Err(message) => {
+            host.set_message(message);
+            return false;
+        }
+    };
+    host.before_remove(idx, &data);
+    host.remove_entry(idx);
+    host.after_remove(idx, data);
+    true
+}
+
 /// The index a buffer has after `removed` is deleted from the buffer vector.
 /// `None` means the index referred to the removed buffer.
 pub fn index_after_removing(index: usize, removed: usize) -> Option<usize> {

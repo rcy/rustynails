@@ -89,6 +89,173 @@ impl emacs::registry::Named for Buf {
     }
 }
 
+pub struct DiredKillData {
+    replacements: Vec<(WindowId, Option<WindowHistoryEntry>)>,
+}
+
+impl emacs::registry::BufferHost for App {
+    type KillData = DiredKillData;
+
+    fn buffer_count(&self) -> usize {
+        self.buffers.len()
+    }
+
+    fn current_index(&self) -> usize {
+        self.current
+    }
+
+    fn set_current_index(&mut self, idx: usize) {
+        self.current = idx;
+    }
+
+    fn previous_index(&self) -> usize {
+        self.previous
+    }
+
+    fn set_previous_index(&mut self, idx: usize) {
+        self.previous = idx;
+    }
+
+    fn next_visit_stamp(&mut self) -> u64 {
+        self.visit_seq += 1;
+        self.visit_seq
+    }
+
+    fn set_last_visited(&mut self, idx: usize, stamp: u64) {
+        self.buffers[idx].last_visited = stamp;
+    }
+
+    fn before_switch(&mut self, _old: usize, _new: usize) {
+        self.save_active_view();
+    }
+
+    fn after_switch(&mut self, _old: usize, new: usize) {
+        let cols = self.viewport_cols;
+        let height = self.viewport_rows.max(1);
+        let margin = self.scroll_margin;
+        let buf = &mut self.buffers[new].buffer;
+        buf.set_width(cols);
+        buf.ensure_point_visible(height, margin);
+        let view = capture_view(&self.buffers[new].buffer);
+        self.set_window_buffer(self.active_window, new, view);
+    }
+
+    fn revisiting_current_is_noop(&self) -> bool {
+        true
+    }
+
+    fn prepare_kill(&mut self, idx: usize) -> Result<Self::KillData, String> {
+        if self.buffers[idx].kind == Kind::Scratch {
+            return Err("Cannot kill *scratch*".to_string());
+        }
+        if self.buffers[idx].kind == Kind::Messages {
+            self.message_log.clear();
+            self.last_logged_message = self.message.clone();
+        }
+        let name = self.buffers[idx].name.clone();
+        if self
+            .shell_job
+            .as_ref()
+            .is_some_and(|job| job.buffer_name.as_deref() == Some(name.as_str()))
+        {
+            if let Some(job) = &mut self.shell_job {
+                job.process.kill();
+            }
+            self.shell_job = None;
+            self.message = Some("Shell command killed".to_string());
+        }
+        self.save_active_view();
+        // Choose every window's replacement from its own history before the
+        // buffer indices shift.
+        let replacements = self
+            .windows
+            .iter()
+            .filter(|window| window.buffer == idx)
+            .map(|window| {
+                let entry = window
+                    .prev_buffers
+                    .iter()
+                    .find(|entry| entry.buffer != idx && entry.buffer < self.buffers.len())
+                    .copied();
+                (window.id, entry)
+            })
+            .collect();
+        Ok(DiredKillData { replacements })
+    }
+
+    fn set_message(&mut self, message: String) {
+        self.message = Some(message);
+    }
+
+    fn remove_entry(&mut self, idx: usize) {
+        self.buffers.remove(idx);
+        // Removing a buffer shifts indices, so the painted index no longer
+        // identifies the same buffer.
+        self.drawn_buffer = None;
+    }
+
+    fn after_remove(&mut self, idx: usize, data: Self::KillData) {
+        for window in &mut self.windows {
+            if let Some(buffer) = emacs::registry::index_after_removing(window.buffer, idx) {
+                window.buffer = buffer;
+            }
+            window.prev_buffers.retain(|entry| entry.buffer != idx);
+            for entry in &mut window.prev_buffers {
+                if entry.buffer > idx {
+                    entry.buffer -= 1;
+                }
+            }
+        }
+        let fallback = idx.min(self.buffers.len().saturating_sub(1));
+        let fallback_view = capture_view(&self.buffers[fallback].buffer);
+        let mut active_replacement = None;
+        for (id, entry) in data.replacements {
+            let (buffer, view) = match entry {
+                Some(entry) => (
+                    emacs::registry::index_after_removing(entry.buffer, idx).unwrap_or(fallback),
+                    entry.view,
+                ),
+                None => (fallback, fallback_view),
+            };
+            if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
+                window.buffer = buffer;
+                window.view = view;
+            }
+            if id == self.active_window {
+                active_replacement = Some((buffer, view));
+            }
+        }
+        if let Some((buffer, view)) = active_replacement {
+            self.current = buffer;
+            restore_view(&mut self.buffers[buffer].buffer, view);
+            self.note_buffer_visit(buffer);
+        } else if let Some(buffer) = emacs::registry::index_after_removing(self.current, idx) {
+            self.current = buffer;
+        } else {
+            self.current = fallback;
+        }
+        if let Some(window) = self.windows.iter_mut().find(|w| w.id == self.active_window) {
+            window.buffer = self.current;
+        }
+        self.previous =
+            emacs::registry::index_after_removing(self.previous, idx).unwrap_or(fallback);
+        if self.previous == self.current {
+            let history_previous = self
+                .windows
+                .iter()
+                .find(|window| window.id == self.active_window)
+                .and_then(|window| {
+                    window
+                        .prev_buffers
+                        .iter()
+                        .find(|entry| entry.buffer != self.current)
+                        .map(|entry| entry.buffer)
+                });
+            self.previous = history_previous.unwrap_or(fallback);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DiredEdit {
     /// The original listing, restored when changes are aborted.
@@ -623,22 +790,7 @@ impl App {
     }
 
     fn switch_to(&mut self, idx: usize) {
-        if idx >= self.buffers.len() || idx == self.current {
-            return;
-        }
-        self.save_active_view();
-        let old = self.current;
-        self.previous = old;
-        self.current = idx;
-        self.note_buffer_visit(idx);
-        let cols = self.viewport_cols;
-        let height = self.viewport_rows.max(1);
-        let margin = self.scroll_margin;
-        let buf = &mut self.buffers[idx].buffer;
-        buf.set_width(cols);
-        buf.ensure_point_visible(height, margin);
-        let view = capture_view(&self.buffers[idx].buffer);
-        self.set_window_buffer(self.active_window, idx, view);
+        emacs::registry::switch_to(self, idx);
     }
 
     fn select_window(&mut self, id: WindowId) {
@@ -878,108 +1030,9 @@ impl App {
     }
 
     /// Kill a buffer. `*scratch*` cannot be killed.
+    /// Kill a buffer. `*scratch*` cannot be killed.
     fn kill_buffer(&mut self, idx: usize) {
-        if idx >= self.buffers.len() {
-            return;
-        }
-        if self.buffers[idx].kind == Kind::Scratch {
-            self.message = Some("Cannot kill *scratch*".to_string());
-            return;
-        }
-        if self.buffers[idx].kind == Kind::Messages {
-            self.message_log.clear();
-            self.last_logged_message = self.message.clone();
-        }
-        let name = self.buffers[idx].name.clone();
-        if self
-            .shell_job
-            .as_ref()
-            .is_some_and(|job| job.buffer_name.as_deref() == Some(name.as_str()))
-        {
-            if let Some(job) = &mut self.shell_job {
-                job.process.kill();
-            }
-            self.shell_job = None;
-            self.message = Some("Shell command killed".to_string());
-        }
-        self.save_active_view();
-        // Choose every window's replacement from its own history before the
-        // buffer indices shift.
-        let replacements: Vec<(WindowId, Option<WindowHistoryEntry>)> = self
-            .windows
-            .iter()
-            .filter(|window| window.buffer == idx)
-            .map(|window| {
-                let entry = window
-                    .prev_buffers
-                    .iter()
-                    .find(|entry| entry.buffer != idx && entry.buffer < self.buffers.len())
-                    .copied();
-                (window.id, entry)
-            })
-            .collect();
-        self.buffers.remove(idx);
-        // Removing a buffer shifts indices, so the painted index no longer
-        // identifies the same buffer.
-        self.drawn_buffer = None;
-        for window in &mut self.windows {
-            if let Some(buffer) = emacs::registry::index_after_removing(window.buffer, idx) {
-                window.buffer = buffer;
-            }
-            window.prev_buffers.retain(|entry| entry.buffer != idx);
-            for entry in &mut window.prev_buffers {
-                if entry.buffer > idx {
-                    entry.buffer -= 1;
-                }
-            }
-        }
-        let fallback = idx.min(self.buffers.len().saturating_sub(1));
-        let fallback_view = capture_view(&self.buffers[fallback].buffer);
-        let mut active_replacement = None;
-        for (id, entry) in replacements {
-            let (buffer, view) = match entry {
-                Some(entry) => (
-                    emacs::registry::index_after_removing(entry.buffer, idx).unwrap_or(fallback),
-                    entry.view,
-                ),
-                None => (fallback, fallback_view),
-            };
-            if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
-                window.buffer = buffer;
-                window.view = view;
-            }
-            if id == self.active_window {
-                active_replacement = Some((buffer, view));
-            }
-        }
-        if let Some((buffer, view)) = active_replacement {
-            self.current = buffer;
-            restore_view(&mut self.buffers[buffer].buffer, view);
-            self.note_buffer_visit(buffer);
-        } else if let Some(buffer) = emacs::registry::index_after_removing(self.current, idx) {
-            self.current = buffer;
-        } else {
-            self.current = fallback;
-        }
-        if let Some(window) = self.windows.iter_mut().find(|w| w.id == self.active_window) {
-            window.buffer = self.current;
-        }
-        self.previous =
-            emacs::registry::index_after_removing(self.previous, idx).unwrap_or(fallback);
-        if self.previous == self.current {
-            let history_previous = self
-                .windows
-                .iter()
-                .find(|window| window.id == self.active_window)
-                .and_then(|window| {
-                    window
-                        .prev_buffers
-                        .iter()
-                        .find(|entry| entry.buffer != self.current)
-                        .map(|entry| entry.buffer)
-                });
-            self.previous = history_previous.unwrap_or(fallback);
-        }
+        emacs::registry::kill_buffer(self, idx);
     }
 
     // ---- shell commands ----------------------------------------------------

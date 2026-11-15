@@ -152,6 +152,122 @@ impl emacs::registry::Named for Chan {
     }
 }
 
+pub struct CricrKillData {
+    replacement: Option<usize>,
+}
+
+impl emacs::registry::BufferHost for App {
+    type KillData = CricrKillData;
+
+    fn buffer_count(&self) -> usize {
+        self.buffers.len()
+    }
+
+    fn current_index(&self) -> usize {
+        self.current
+    }
+
+    fn set_current_index(&mut self, idx: usize) {
+        self.current = idx;
+    }
+
+    fn previous_index(&self) -> usize {
+        self.previous
+    }
+
+    fn set_previous_index(&mut self, idx: usize) {
+        self.previous = idx;
+    }
+
+    fn next_visit_stamp(&mut self) -> u64 {
+        self.visit_seq += 1;
+        self.visit_seq
+    }
+
+    fn set_last_visited(&mut self, idx: usize, stamp: u64) {
+        self.buffers[idx].last_visited = stamp;
+    }
+
+    fn before_switch(&mut self, old: usize, _new: usize) {
+        if !self.in_next_active {
+            // Switching any other way ends a `C-c C-SPC` run.
+            self.next_active_origin = None;
+        }
+        // Leaving a buffer: its unread separator has been seen.
+        self.remove_marker(old);
+    }
+
+    fn after_switch(&mut self, _old: usize, new: usize) {
+        self.buffers[new].unread = 0;
+        self.buffers[new].mentioned = false;
+        // Follow the newest output only if we were already at the end there;
+        // otherwise leave point where the user last had it.
+        if self.buffers[new].buffer.at_end() {
+            self.buffers[new].buffer.end_of_buffer();
+        }
+    }
+
+    fn prepare_kill(&mut self, idx: usize) -> Result<Self::KillData, String> {
+        let kind = self.buffers[idx].kind;
+        let server = self.buffers[idx].server;
+        let target = self.buffers[idx].target.clone();
+        match kind {
+            Kind::Server => return Err("Cannot kill a server buffer".to_string()),
+            Kind::Scratch => return Err("Cannot kill *scratch*".to_string()),
+            Kind::Channel => {
+                self.send(
+                    server,
+                    ClientCommand::Part {
+                        channel: target,
+                        reason: None,
+                    },
+                );
+            }
+            Kind::Query | Kind::Help => {}
+        }
+        // Preserve the latest lines before the buffer (and its log) goes away.
+        if self.buffers[idx].history_dirty {
+            if let Some(dir) = self.history_dir.clone() {
+                self.save_history_buffer(&dir, idx);
+            }
+        }
+        Ok(CricrKillData {
+            replacement: emacs::registry::replacement_after_kill(&self.buffers, self.previous, idx),
+        })
+    }
+
+    fn set_message(&mut self, message: String) {
+        self.message = Some(message);
+    }
+
+    fn before_remove(&mut self, idx: usize, data: &Self::KillData) {
+        if self.current == idx {
+            if let Some(replacement) = data.replacement {
+                // Use the normal switch path so the replacement's visit order
+                // and point behave exactly as if the user had selected it.
+                self.switch_to(replacement);
+            }
+        }
+    }
+
+    fn remove_entry(&mut self, idx: usize) {
+        self.buffers.remove(idx);
+    }
+
+    fn after_remove(&mut self, idx: usize, _data: Self::KillData) {
+        if self.current > idx {
+            self.current -= 1;
+        } else if self.current == idx {
+            self.current = idx.min(self.buffers.len().saturating_sub(1));
+        }
+        self.previous = match emacs::registry::index_after_removing(self.previous, idx) {
+            Some(previous) if previous != self.current => previous,
+            _ => emacs::registry::most_recent_excluding(&self.buffers, self.current)
+                .unwrap_or(self.current),
+        };
+    }
+}
+
 /// A quiet spell after which activity in the buffer you are already viewing
 /// still gets an unread separator, so returning to the terminal shows where
 /// output resumed.
@@ -750,30 +866,7 @@ impl App {
     }
 
     fn switch_to(&mut self, idx: usize) {
-        if idx >= self.buffers.len() {
-            return;
-        }
-        if !self.in_next_active {
-            // Switching any other way ends a `C-c C-SPC` run.
-            self.next_active_origin = None;
-        }
-        if idx != self.current {
-            // Leaving a buffer: its unread separator has been seen.
-            let old = self.current;
-            self.remove_marker(old);
-            self.previous = old;
-        }
-        self.current = idx;
-        self.buffers[idx].unread = 0;
-        self.buffers[idx].mentioned = false;
-        // Keep the read marker / first-unread of the buffer we just entered.
-        self.visit_seq += 1;
-        self.buffers[idx].last_visited = self.visit_seq;
-        // Follow the newest output only if we were already at the end there;
-        // otherwise leave point where the user last had it.
-        if self.buffers[idx].buffer.at_end() {
-            self.buffers[idx].buffer.end_of_buffer();
-        }
+        emacs::registry::switch_to(self, idx);
     }
 
     fn scratch_index(&self) -> Option<usize> {
@@ -1118,58 +1211,7 @@ impl App {
     /// (like Emacs's `switch-to-prev-buffer`) and keep walking back through the
     /// visit history on later kills.
     fn kill_buffer(&mut self, idx: usize) {
-        if idx >= self.buffers.len() {
-            return;
-        }
-        let kind = self.buffers[idx].kind;
-        let server = self.buffers[idx].server;
-        let target = self.buffers[idx].target.clone();
-        match kind {
-            Kind::Server => {
-                self.message = Some("Cannot kill a server buffer".to_string());
-                return;
-            }
-            Kind::Scratch => {
-                self.message = Some("Cannot kill *scratch*".to_string());
-                return;
-            }
-            Kind::Channel => {
-                self.send(
-                    server,
-                    ClientCommand::Part {
-                        channel: target,
-                        reason: None,
-                    },
-                );
-            }
-            Kind::Query | Kind::Help => {}
-        }
-        // Preserve the latest lines before the buffer (and its log) goes away.
-        if self.buffers[idx].history_dirty {
-            if let Some(dir) = self.history_dir.clone() {
-                self.save_history_buffer(&dir, idx);
-            }
-        }
-        if self.current == idx {
-            if let Some(replacement) =
-                emacs::registry::replacement_after_kill(&self.buffers, self.previous, idx)
-            {
-                // Use the normal switch path so the replacement's visit order
-                // and point behave exactly as if the user had selected it.
-                self.switch_to(replacement);
-            }
-        }
-        self.buffers.remove(idx);
-        if self.current > idx {
-            self.current -= 1;
-        } else if self.current == idx {
-            self.current = idx.min(self.buffers.len().saturating_sub(1));
-        }
-        self.previous = match emacs::registry::index_after_removing(self.previous, idx) {
-            Some(previous) if previous != self.current => previous,
-            _ => emacs::registry::most_recent_excluding(&self.buffers, self.current)
-                .unwrap_or(self.current),
-        };
+        emacs::registry::kill_buffer(self, idx);
     }
 
     fn send(&mut self, server: usize, command: ClientCommand) {

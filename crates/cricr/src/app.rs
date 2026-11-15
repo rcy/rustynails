@@ -40,35 +40,22 @@ pub enum Kind {
     Help,
 }
 
-/// The minibuffer prompt, if one is active.
-#[derive(Debug, Clone)]
-pub enum Prompt {
-    None,
-    SwitchBuffer {
-        input: String,
-        /// Cursor position within `input`, as a char index.
-        cursor: usize,
-        selected: usize,
-    },
-    BrowseUrl {
-        input: String,
-        cursor: usize,
-        selected: usize,
-    },
+/// What an active minibuffer prompt is asking for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CricrPromptKind {
+    SwitchBuffer,
+    BrowseUrl,
     /// Set the channel topic; the current topic is shown as a default
     /// (`C-c C-t`).
     Topic {
-        input: String,
-        cursor: usize,
         default: String,
     },
     /// Kill (and part from) a buffer chosen from a list (`C-x k`).
-    KillBuffer {
-        input: String,
-        cursor: usize,
-        selected: usize,
-    },
+    KillBuffer,
 }
+
+/// The active minibuffer prompt, if any.
+pub type Prompt = Option<emacs::prompt::PromptEdit<CricrPromptKind>>;
 
 /// A pending multi-key prefix (`C-x`, `C-c`, or `C-c C-f`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -252,12 +239,6 @@ pub struct App {
     pub cursor_style: Style,
     pub should_quit: bool,
     pub prompt: Prompt,
-    /// Mark within the active minibuffer input, as a char index.
-    prompt_mark: Option<usize>,
-    /// Range of the last prompt yank, for `M-y` (`yank-pop`).
-    prompt_last_yank: Option<(usize, usize)>,
-    /// True after `C-x` in a prompt, waiting for `C-x` (`C-x C-x`).
-    prompt_cx: bool,
     /// Height of the minibuffer during the current prompt, never shrinking as
     /// the candidate list narrows (extra rows are padded with blank lines).
     minibuffer_rows: u16,
@@ -326,10 +307,7 @@ impl App {
             theme,
             cursor_style,
             should_quit: false,
-            prompt: Prompt::None,
-            prompt_mark: None,
-            prompt_last_yank: None,
-            prompt_cx: false,
+            prompt: None,
             minibuffer_rows: 1,
             previous: 0,
             activity_seq: 0,
@@ -1233,7 +1211,7 @@ impl App {
         self.completions = None;
         // ...and cancels an overdue-but-unshown prefix hint.
         emacs::prefix::clear(&mut self.prefix_echo);
-        if !matches!(self.prompt, Prompt::None) {
+        if self.prompt.is_some() {
             self.handle_prompt_key(key);
             return;
         }
@@ -1528,27 +1506,17 @@ impl App {
     }
 
     fn start_switch_buffer(&mut self) {
-        self.prompt = Prompt::SwitchBuffer {
-            input: String::new(),
-            cursor: 0,
-            selected: 0,
-        };
+        self.prompt = Some(emacs::prompt::PromptEdit::new(
+            CricrPromptKind::SwitchBuffer,
+        ));
     }
 
     fn start_browse_url(&mut self) {
-        self.prompt = Prompt::BrowseUrl {
-            input: String::new(),
-            cursor: 0,
-            selected: 0,
-        };
+        self.prompt = Some(emacs::prompt::PromptEdit::new(CricrPromptKind::BrowseUrl));
     }
 
     fn start_kill_buffer(&mut self) {
-        self.prompt = Prompt::KillBuffer {
-            input: String::new(),
-            cursor: 0,
-            selected: 0,
-        };
+        self.prompt = Some(emacs::prompt::PromptEdit::new(CricrPromptKind::KillBuffer));
     }
 
     /// Buffers matching `input` (case-insensitive substring), most recently
@@ -1667,56 +1635,21 @@ impl App {
     }
 
     fn prompt_move(&mut self, count: usize, delta: isize) {
-        let selected = match &mut self.prompt {
-            Prompt::SwitchBuffer { selected, .. }
-            | Prompt::BrowseUrl { selected, .. }
-            | Prompt::KillBuffer { selected, .. } => selected,
-            Prompt::None | Prompt::Topic { .. } => return,
-        };
-        if count == 0 {
-            *selected = 0;
-            return;
-        }
-        let next = *selected as isize + delta;
-        *selected = next.clamp(0, count as isize - 1) as usize;
-    }
-
-    /// Apply `f` to the active prompt's editable text and cursor. Returns
-    /// `None` when no prompt is active.
-    fn prompt_edit<R>(&mut self, f: impl FnOnce(&mut String, &mut usize) -> R) -> Option<R> {
-        let (input, cursor) = match &mut self.prompt {
-            Prompt::SwitchBuffer { input, cursor, .. }
-            | Prompt::BrowseUrl { input, cursor, .. }
-            | Prompt::KillBuffer { input, cursor, .. }
-            | Prompt::Topic { input, cursor, .. } => (input, cursor),
-            Prompt::None => return None,
-        };
-        Some(f(input, cursor))
-    }
-
-    /// Reset the candidate selection after the input text changes.
-    fn prompt_reset_selection(&mut self) {
-        match &mut self.prompt {
-            Prompt::SwitchBuffer { selected, .. }
-            | Prompt::BrowseUrl { selected, .. }
-            | Prompt::KillBuffer { selected, .. } => *selected = 0,
-            _ => {}
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.move_selection(count, delta);
         }
     }
 
-    fn prompt_cursor_pos(&self) -> Option<usize> {
-        match &self.prompt {
-            Prompt::SwitchBuffer { cursor, .. }
-            | Prompt::BrowseUrl { cursor, .. }
-            | Prompt::KillBuffer { cursor, .. }
-            | Prompt::Topic { cursor, .. } => Some(*cursor),
-            Prompt::None => None,
-        }
+    fn prompt_edit<R>(
+        &mut self,
+        f: impl FnOnce(&mut emacs::prompt::PromptEdit<CricrPromptKind>) -> R,
+    ) -> Option<R> {
+        self.prompt.as_mut().map(f)
     }
 
     fn prompt_set_mark(&mut self) {
-        if let Some(cursor) = self.prompt_cursor_pos() {
-            self.prompt_mark = Some(cursor);
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.set_mark();
             self.message = Some("Mark set".to_string());
         }
     }
@@ -1726,66 +1659,46 @@ impl App {
         self.prompt_insert_str(c.encode_utf8(&mut buf));
     }
 
-    /// Insert `text` at the cursor.
     fn prompt_insert_str(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut mark = self.prompt_mark;
-        let inserted = self.prompt_edit(|input, cursor| {
-            emacs::prompt::insert(input, cursor, &mut mark, text);
-        });
-        self.prompt_mark = mark;
-        if inserted.is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.insert_str(text)) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_delete_backward(&mut self) {
-        let mut mark = self.prompt_mark;
-        let removed = self
-            .prompt_edit(|input, cursor| emacs::prompt::delete_backward(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if removed.flatten().is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.delete_backward()) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_delete_forward(&mut self) {
-        let mut mark = self.prompt_mark;
-        let removed = self
-            .prompt_edit(|input, cursor| emacs::prompt::delete_forward(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if removed.flatten().is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.delete_forward()) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_move_cursor(&mut self, delta: isize) {
-        self.prompt_edit(|input, cursor| emacs::prompt::move_cursor(input, cursor, delta));
+        self.prompt_edit(|edit| edit.move_cursor(delta));
         self.last_command = LastCommand::Other;
     }
 
     fn prompt_cursor_start(&mut self) {
-        self.prompt_edit(|_, cursor| emacs::prompt::cursor_start(cursor));
+        self.prompt_edit(|edit| edit.cursor_start());
         self.last_command = LastCommand::Other;
     }
 
     fn prompt_cursor_end(&mut self) {
-        self.prompt_edit(|input, cursor| emacs::prompt::cursor_end(input, cursor));
+        self.prompt_edit(|edit| edit.cursor_end());
         self.last_command = LastCommand::Other;
     }
 
     fn prompt_forward_word(&mut self) {
-        self.prompt_edit(|input, cursor| emacs::prompt::forward_word(input, cursor));
+        self.prompt_edit(|edit| edit.forward_word());
         self.last_command = LastCommand::Other;
     }
 
     fn prompt_backward_word(&mut self) {
-        self.prompt_edit(|input, cursor| emacs::prompt::backward_word(input, cursor));
+        self.prompt_edit(|edit| edit.backward_word());
         self.last_command = LastCommand::Other;
     }
 
@@ -1798,107 +1711,66 @@ impl App {
     }
 
     fn prompt_capitalize_word(&mut self) {
-        let mut mark = self.prompt_mark;
-        let changed = self
-            .prompt_edit(|input, cursor| emacs::prompt::capitalize_word(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if changed.flatten().is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.capitalize_word()) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
     fn prompt_case_word(&mut self, up: bool) {
-        let mut mark = self.prompt_mark;
-        let changed = self
-            .prompt_edit(|input, cursor| emacs::prompt::case_word(input, cursor, &mut mark, up));
-        self.prompt_mark = mark;
-        if changed.flatten().is_some() {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.case_word(up)) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
-    /// Transpose the characters around the cursor (`C-t`).
     fn prompt_transpose_chars(&mut self) {
-        let changed = self.prompt_edit(emacs::prompt::transpose_chars);
-        if changed == Some(true) {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.transpose_chars()) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
-    /// Transpose the words around the cursor (`M-t`).
     fn prompt_transpose_words(&mut self) {
-        let changed = self.prompt_edit(emacs::prompt::transpose_words);
-        if changed == Some(true) {
-            self.prompt_reset_selection();
+        if self.prompt_edit(|edit| edit.transpose_words()) == Some(true) {
             self.last_command = LastCommand::Other;
         }
     }
 
-    /// Kill from the cursor to the end of the input (`C-k`).
     fn prompt_kill_line(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed =
-            self.prompt_edit(|input, cursor| emacs::prompt::kill_line(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if let Some(Some(killed)) = killed {
+        let killed = self.prompt.as_mut().and_then(|edit| edit.kill_line());
+        if let Some(killed) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
         }
     }
 
-    /// Kill the word before the cursor (`M-DEL`).
     fn prompt_backward_kill_word(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed = self.prompt_edit(|input, cursor| {
-            emacs::prompt::backward_kill_word(input, cursor, &mut mark)
-        });
-        self.prompt_mark = mark;
-        if let Some(Some(killed)) = killed {
+        let killed = self
+            .prompt
+            .as_mut()
+            .and_then(|edit| edit.backward_kill_word());
+        if let Some(killed) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
         }
     }
 
-    /// Kill from the cursor to the end of the next word (`M-d`).
     fn prompt_kill_word(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed =
-            self.prompt_edit(|input, cursor| emacs::prompt::kill_word(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if let Some(Some(killed)) = killed {
+        let killed = self.prompt.as_mut().and_then(|edit| edit.kill_word());
+        if let Some(killed) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
         }
     }
 
-    /// Kill the marked region.
     fn prompt_kill_region(&mut self, prev: LastCommand) {
-        let mut mark = self.prompt_mark;
-        let killed =
-            self.prompt_edit(|input, cursor| emacs::prompt::kill_region(input, cursor, &mut mark));
-        self.prompt_mark = mark;
-        if let Some(Some(killed)) = killed {
+        let killed = self.prompt.as_mut().and_then(|edit| edit.kill_region());
+        if let Some(killed) = killed {
             self.kill_new(&killed, prev == LastCommand::Kill);
-            self.prompt_reset_selection();
             self.last_command = LastCommand::Kill;
         }
     }
 
-    /// Save the marked region to the kill ring.
     fn prompt_copy_region(&mut self, prev: LastCommand) {
-        let Some(cursor) = self.prompt_cursor_pos() else {
-            return;
-        };
-        let mark = self.prompt_mark;
-        let text = self
-            .prompt_edit(|input, _| emacs::prompt::copy_region(input, cursor, mark))
-            .flatten();
+        let text = self.prompt.as_ref().and_then(|edit| edit.copy_region());
         if let Some(text) = text {
             self.kill_new(&text, prev == LastCommand::Kill);
             self.last_command = LastCommand::Kill;
@@ -1906,56 +1778,28 @@ impl App {
     }
 
     fn prompt_exchange_point_and_mark(&mut self) {
-        let Some(mark) = self.prompt_mark else {
-            return;
-        };
-        let Some(cursor) = self.prompt_cursor_pos() else {
-            return;
-        };
-        self.prompt_mark = Some(cursor);
-        self.prompt_edit(|_, cursor| *cursor = mark);
+        self.prompt_edit(|edit| edit.exchange_point_and_mark());
     }
 
-    /// Insert the most recent kill at the cursor (`C-y`).
     fn prompt_yank(&mut self) {
-        let text = match self.kill_ring.yank() {
-            Some(text) => text,
-            None => return,
+        let Some(text) = self.kill_ring.yank() else {
+            return;
         };
-        let mut mark = self.prompt_mark;
-        let inserted = self.prompt_edit(|input, cursor| {
-            let start = (*cursor).min(input.chars().count());
-            emacs::prompt::insert(input, cursor, &mut mark, &text);
-            (start, start + text.chars().count())
-        });
-        self.prompt_mark = mark;
-        if let Some((start, end)) = inserted {
-            self.prompt_last_yank = Some((start, end));
-            self.prompt_reset_selection();
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.yank(&text);
             self.last_command = LastCommand::Yank;
         }
     }
 
-    /// Replace the last yank with the previous kill (`M-y`).
     fn prompt_yank_pop(&mut self, prev: LastCommand) {
         if prev != LastCommand::Yank {
             return;
         }
-        let Some((start, end)) = self.prompt_last_yank else {
-            return;
-        };
         let Some(text) = self.kill_ring.yank_pop() else {
             return;
         };
-        let replaced = self.prompt_edit(|input, cursor| {
-            let (start, end) = emacs::prompt::replace_range(input, start, end, &text);
-            *cursor = end;
-            (start, end)
-        });
-        if let Some((start, end)) = replaced {
-            self.prompt_mark = None;
-            self.prompt_last_yank = Some((start, end));
-            self.prompt_reset_selection();
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.yank_pop(&text);
             self.last_command = LastCommand::Yank;
         }
     }
@@ -1965,7 +1809,7 @@ impl App {
             return;
         };
         if let Some(text) = self.history.prev(&current) {
-            self.set_prompt_input(text);
+            self.set_prompt_input(&text);
         }
     }
 
@@ -1974,51 +1818,40 @@ impl App {
             return;
         }
         if let Some(text) = self.history.next() {
-            self.set_prompt_input(text);
+            self.set_prompt_input(&text);
         }
     }
 
     fn prompt_input(&self) -> Option<String> {
-        match &self.prompt {
-            Prompt::SwitchBuffer { input, .. }
-            | Prompt::BrowseUrl { input, .. }
-            | Prompt::KillBuffer { input, .. }
-            | Prompt::Topic { input, .. } => Some(input.clone()),
-            Prompt::None => None,
-        }
+        self.prompt.as_ref().map(|edit| edit.input.clone())
     }
 
-    fn set_prompt_input(&mut self, text: String) {
-        let len = text.chars().count();
-        self.prompt_edit(|input, cursor| {
-            *input = text;
-            *cursor = len;
-        });
-        self.prompt_reset_selection();
+    fn set_prompt_input(&mut self, text: &str) {
+        self.prompt_edit(|edit| edit.set_input(text));
     }
 
     fn cancel_prompt(&mut self) {
-        self.prompt = Prompt::None;
-        self.prompt_mark = None;
-        self.prompt_last_yank = None;
-        self.prompt_cx = false;
+        self.prompt = None;
         self.message = None;
     }
 
     fn prompt_complete(&mut self) {
-        let candidates = match &self.prompt {
-            Prompt::SwitchBuffer { input, .. } => self
-                .switch_candidates(input)
+        let Some(edit) = self.prompt.as_ref() else {
+            return;
+        };
+        let candidates = match &edit.kind {
+            CricrPromptKind::SwitchBuffer => self
+                .switch_candidates(&edit.input)
                 .into_iter()
                 .map(|i| self.buffers[i].target.clone())
                 .collect::<Vec<_>>(),
-            Prompt::BrowseUrl { input, .. } => self.url_candidates(input),
-            Prompt::KillBuffer { input, .. } => self
-                .kill_candidates(input)
+            CricrPromptKind::BrowseUrl => self.url_candidates(&edit.input),
+            CricrPromptKind::KillBuffer => self
+                .kill_candidates(&edit.input)
                 .into_iter()
                 .map(|i| self.buffers[i].target.clone())
                 .collect::<Vec<_>>(),
-            Prompt::None | Prompt::Topic { .. } => return,
+            CricrPromptKind::Topic { .. } => return,
         };
         if candidates.is_empty() {
             return;
@@ -2028,25 +1861,8 @@ impl App {
         } else {
             common_prefix(&candidates)
         };
-        if let Prompt::SwitchBuffer {
-            input,
-            cursor,
-            selected,
-        }
-        | Prompt::BrowseUrl {
-            input,
-            cursor,
-            selected,
-        }
-        | Prompt::KillBuffer {
-            input,
-            cursor,
-            selected,
-        } = &mut self.prompt
-        {
-            *cursor = completion.chars().count();
-            *input = completion;
-            *selected = 0;
+        if let Some(edit) = self.prompt.as_mut() {
+            edit.apply_completion(&completion);
         }
     }
 
@@ -2062,8 +1878,10 @@ impl App {
             }
             return;
         }
-        if self.prompt_cx {
-            self.prompt_cx = false;
+        if self.prompt.as_ref().is_some_and(|edit| edit.cx) {
+            if let Some(edit) = self.prompt.as_mut() {
+                edit.cx = false;
+            }
             if key.code == KeyCode::Esc {
                 self.cancel_prompt();
             } else if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -2074,7 +1892,9 @@ impl App {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
-            self.prompt_cx = true;
+            if let Some(edit) = self.prompt.as_mut() {
+                edit.cx = true;
+            }
             return;
         }
         match key.code {
@@ -2099,11 +1919,14 @@ impl App {
             }
             _ => {}
         }
-        let count = match &self.prompt {
-            Prompt::SwitchBuffer { input, .. } => self.switch_candidates(input).len(),
-            Prompt::BrowseUrl { input, .. } => self.url_candidates(input).len(),
-            Prompt::KillBuffer { input, .. } => self.kill_candidates(input).len(),
-            Prompt::None | Prompt::Topic { .. } => 0,
+        let count = match self.prompt.as_ref() {
+            Some(edit) => match &edit.kind {
+                CricrPromptKind::SwitchBuffer => self.switch_candidates(&edit.input).len(),
+                CricrPromptKind::BrowseUrl => self.url_candidates(&edit.input).len(),
+                CricrPromptKind::KillBuffer => self.kill_candidates(&edit.input).len(),
+                CricrPromptKind::Topic { .. } => 0,
+            },
+            _ => 0,
         };
         use Action::*;
         let action = keymap::translate(key);
@@ -2158,53 +1981,59 @@ impl App {
     }
 
     fn commit_prompt(&mut self) {
-        match std::mem::replace(&mut self.prompt, Prompt::None) {
-            Prompt::None => {}
-            Prompt::SwitchBuffer {
-                input, selected, ..
-            } => {
-                let candidates = self.switch_candidates(&input);
+        let Some(edit) = self.prompt.take() else {
+            return;
+        };
+        match edit.kind {
+            CricrPromptKind::SwitchBuffer => {
+                let candidates = self.switch_candidates(&edit.input);
+                let selected = edit.selected_index(candidates.len());
                 if let Some(&i) = candidates.get(selected) {
                     self.switch_to(i);
-                } else if input.trim().is_empty() {
+                } else if edit.input.trim().is_empty() {
                     let prev = self.previous;
                     if prev < self.buffers.len() {
                         self.switch_to(prev);
                     }
-                } else if let Some(i) = self.buffers.iter().position(|b| b.target == input.trim()) {
+                } else if let Some(i) = self
+                    .buffers
+                    .iter()
+                    .position(|b| b.target == edit.input.trim())
+                {
                     self.switch_to(i);
                 } else {
-                    self.message = Some(format!("No such buffer: {}", input.trim()));
+                    self.message = Some(format!("No such buffer: {}", edit.input.trim()));
                 }
             }
-            Prompt::BrowseUrl {
-                input, selected, ..
-            } => {
-                let urls = self.url_candidates(&input);
-                let url = urls
-                    .get(selected)
-                    .cloned()
-                    .or_else(|| (!input.trim().is_empty()).then(|| input.trim().to_string()));
+            CricrPromptKind::BrowseUrl => {
+                let urls = self.url_candidates(&edit.input);
+                let selected = edit.selected_index(urls.len());
+                let url = urls.get(selected).cloned().or_else(|| {
+                    (!edit.input.trim().is_empty()).then(|| edit.input.trim().to_string())
+                });
                 if let Some(url) = url {
                     self.open_url(&url);
                 }
             }
-            Prompt::KillBuffer {
-                input, selected, ..
-            } => {
-                let candidates = self.kill_candidates(&input);
+            CricrPromptKind::KillBuffer => {
+                let candidates = self.kill_candidates(&edit.input);
+                let selected = edit.selected_index(candidates.len());
                 if let Some(&i) = candidates.get(selected) {
                     self.kill_buffer(i);
-                } else if let Some(i) = self.buffers.iter().position(|b| b.target == input.trim()) {
+                } else if let Some(i) = self
+                    .buffers
+                    .iter()
+                    .position(|b| b.target == edit.input.trim())
+                {
                     self.kill_buffer(i);
-                } else if input.trim().is_empty() {
+                } else if edit.input.trim().is_empty() {
                     let cur = self.current;
                     self.kill_buffer(cur);
                 } else {
-                    self.message = Some(format!("No such buffer: {}", input.trim()));
+                    self.message = Some(format!("No such buffer: {}", edit.input.trim()));
                 }
             }
-            Prompt::Topic { input, default, .. } => {
+            CricrPromptKind::Topic { default } => {
                 let (server, kind, target) = {
                     let c = self.current();
                     (c.server, c.kind, c.target.clone())
@@ -2214,10 +2043,10 @@ impl App {
                     return;
                 }
                 // Empty input means "keep the default" (the current topic).
-                let text = if input.trim().is_empty() {
+                let text = if edit.input.trim().is_empty() {
                     default
                 } else {
-                    input
+                    edit.input
                 };
                 let current = self.current().topic.clone().unwrap_or_default();
                 if text.is_empty() {
@@ -2243,12 +2072,10 @@ impl App {
     }
 
     fn start_topic(&mut self) {
-        let topic = self.current().topic.clone().unwrap_or_default();
-        self.prompt = Prompt::Topic {
-            input: String::new(),
-            cursor: 0,
-            default: topic,
-        };
+        let default = self.current().topic.clone().unwrap_or_default();
+        self.prompt = Some(emacs::prompt::PromptEdit::new(CricrPromptKind::Topic {
+            default,
+        }));
     }
 
     fn toggle_ignore_activity(&mut self) {
@@ -2281,78 +2108,46 @@ impl App {
     /// The active prompt as (prompt line, cursor column, candidate list,
     /// selected index).
     pub fn prompt_view(&self) -> Option<(String, usize, Vec<String>, usize)> {
-        match &self.prompt {
-            Prompt::None => None,
-            Prompt::SwitchBuffer {
-                input,
-                cursor,
-                selected,
-            } => {
+        let edit = self.prompt.as_ref()?;
+        let (prefix, candidates) = match &edit.kind {
+            CricrPromptKind::SwitchBuffer => {
                 let names = self
-                    .switch_candidates(input)
+                    .switch_candidates(&edit.input)
                     .into_iter()
                     .map(|i| self.buffers[i].target.clone())
                     .collect();
-                let prefix = format!(
-                    "Switch to buffer (default {}): ",
-                    self.previous_buffer_name()
-                );
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
+                (
+                    format!(
+                        "Switch to buffer (default {}): ",
+                        self.previous_buffer_name()
+                    ),
                     names,
-                    *selected,
-                ))
+                )
             }
-            Prompt::BrowseUrl {
-                input,
-                cursor,
-                selected,
-            } => {
-                let prefix = "Browse URL: ";
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    self.url_candidates(input),
-                    *selected,
-                ))
+            CricrPromptKind::BrowseUrl => {
+                ("Browse URL: ".to_string(), self.url_candidates(&edit.input))
             }
-            Prompt::KillBuffer {
-                input,
-                cursor,
-                selected,
-            } => {
+            CricrPromptKind::KillBuffer => {
                 let names = self
-                    .kill_candidates(input)
+                    .kill_candidates(&edit.input)
                     .into_iter()
                     .map(|i| self.buffers[i].target.clone())
                     .collect();
-                let prefix = format!("Kill buffer (default {}): ", self.mode_line_name());
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
+                (
+                    format!("Kill buffer (default {}): ", self.mode_line_name()),
                     names,
-                    *selected,
-                ))
+                )
             }
-            Prompt::Topic {
-                input,
-                cursor,
-                default,
-            } => {
+            CricrPromptKind::Topic { default } => {
                 let prefix = if default.is_empty() {
                     "Topic: ".to_string()
                 } else {
                     format!("Topic (default {default}): ")
                 };
-                Some((
-                    format!("{prefix}{input}"),
-                    prefix.chars().count() + *cursor,
-                    Vec::new(),
-                    0,
-                ))
+                (prefix, Vec::new())
             }
-        }
+        };
+        Some(emacs::prompt::view(&prefix, edit, candidates))
     }
 
     /// Height of the minibuffer area, expanded to show prompt candidates.
@@ -2369,7 +2164,7 @@ impl App {
         } else {
             1
         };
-        self.minibuffer_rows = if matches!(self.prompt, Prompt::None) {
+        self.minibuffer_rows = if self.prompt.is_none() {
             desired
         } else {
             self.minibuffer_rows.max(desired)
@@ -2648,9 +2443,9 @@ impl App {
     }
 
     fn prompt_word_before_cursor(&mut self) -> String {
-        self.prompt_edit(|input, cursor| {
-            let chars: Vec<char> = input.chars().collect();
-            let end = (*cursor).min(chars.len());
+        self.prompt_edit(|edit| {
+            let chars: Vec<char> = edit.input.chars().collect();
+            let end = edit.cursor.min(chars.len());
             let mut start = end;
             while start > 0 && is_word_char(chars[start - 1]) {
                 start -= 1;
@@ -2661,17 +2456,17 @@ impl App {
     }
 
     fn prompt_replace_word_before_cursor(&mut self, word: &str) {
-        self.prompt_edit(|input, cursor| {
-            let chars: Vec<char> = input.chars().collect();
-            let end = (*cursor).min(chars.len());
+        self.prompt_edit(|edit| {
+            let chars: Vec<char> = edit.input.chars().collect();
+            let end = edit.cursor.min(chars.len());
             let mut start = end;
             while start > 0 && is_word_char(chars[start - 1]) {
                 start -= 1;
             }
-            let s = char_to_byte(input, start);
-            let e = char_to_byte(input, end);
-            input.replace_range(s..e, word);
-            *cursor = start + word.chars().count();
+            let s = char_to_byte(&edit.input, start);
+            let e = char_to_byte(&edit.input, end);
+            edit.input.replace_range(s..e, word);
+            edit.cursor = start + word.chars().count();
         });
     }
 
@@ -3764,7 +3559,7 @@ impl App {
             return;
         }
         // Prompt input: drop newlines.
-        if !matches!(self.prompt, Prompt::None) {
+        if self.prompt.is_some() {
             let filtered: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
             if filtered.is_empty() {
                 return;
@@ -4223,7 +4018,10 @@ mod tests {
         let mut app = app_without_servers();
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
-        assert!(matches!(app.prompt, Prompt::SwitchBuffer { .. }));
+        assert!(app
+            .prompt
+            .as_ref()
+            .is_some_and(|edit| edit.kind == CricrPromptKind::SwitchBuffer));
         assert!(!app.should_quit);
     }
 
@@ -4233,10 +4031,13 @@ mod tests {
         let mut app = app_without_servers();
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
-        assert!(matches!(app.prompt, Prompt::BrowseUrl { .. }));
+        assert!(app
+            .prompt
+            .as_ref()
+            .is_some_and(|edit| edit.kind == CricrPromptKind::BrowseUrl));
         // A second C-c cancels the prompt; the following key does nothing odd.
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert!(!app.should_quit, "C-c C-b twice must not quit");
     }
@@ -4262,7 +4063,10 @@ mod tests {
         let mut app = app_without_servers();
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
-        assert!(matches!(app.prompt, Prompt::BrowseUrl { .. }));
+        assert!(app
+            .prompt
+            .as_ref()
+            .is_some_and(|edit| edit.kind == CricrPromptKind::BrowseUrl));
         assert!(app.prefix_echo.is_none());
         assert_ne!(app.message.as_deref(), Some("C-c-"));
     }
@@ -4475,9 +4279,12 @@ mod tests {
         // While a prompt is open.
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
-        assert!(matches!(app.prompt, Prompt::SwitchBuffer { .. }));
+        assert!(app
+            .prompt
+            .as_ref()
+            .is_some_and(|edit| edit.kind == CricrPromptKind::SwitchBuffer));
         press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("Quit"));
 
         // During isearch.
@@ -4556,10 +4363,11 @@ mod tests {
         app.buffers[a].topic = Some("hello world".to_string());
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
-        match &app.prompt {
-            Prompt::Topic { input, default, .. } => {
+        let edit = app.prompt.as_ref().expect("expected Topic prompt");
+        match &edit.kind {
+            CricrPromptKind::Topic { default } => {
                 // The current topic is a default, not inserted editable text.
-                assert_eq!(input, "");
+                assert_eq!(edit.input, "");
                 assert_eq!(default, "hello world");
             }
             other => panic!("expected Topic prompt, got {other:?}"),
@@ -4569,7 +4377,7 @@ mod tests {
             press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
         }
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
     }
 
     #[test]
@@ -5006,7 +4814,10 @@ mod tests {
         app.switch_to(a);
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
-        assert!(matches!(app.prompt, Prompt::KillBuffer { .. }));
+        assert!(app
+            .prompt
+            .as_ref()
+            .is_some_and(|edit| edit.kind == CricrPromptKind::KillBuffer));
         for c in "#b".chars() {
             press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
         }
@@ -5624,7 +5435,10 @@ mod tests {
         // buffer even though it never reaches `perform`.
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
-        assert!(matches!(app.prompt, Prompt::BrowseUrl { .. }));
+        assert!(app
+            .prompt
+            .as_ref()
+            .is_some_and(|edit| edit.kind == CricrPromptKind::BrowseUrl));
         assert!(!app.buffers[ch].idle_marked);
         assert_eq!(app.terminal_title(), "cricr");
     }
@@ -6535,14 +6349,13 @@ mod tests {
     fn switch_buffer_prompt_resolves_names() {
         let mut app = app_without_servers();
         let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
-        app.prompt = Prompt::SwitchBuffer {
-            input: "#a".to_string(),
-            cursor: 2,
-            selected: 0,
-        };
+        app.prompt = Some(emacs::prompt::PromptEdit::with_input(
+            CricrPromptKind::SwitchBuffer,
+            "#a".to_string(),
+        ));
         app.commit_prompt();
         assert_eq!(app.current, a);
-        assert!(matches!(app.prompt, Prompt::None));
+        assert!(app.prompt.is_none());
     }
 
     #[test]
@@ -6553,11 +6366,9 @@ mod tests {
         // visiting b last makes it most recent
         app.switch_to(a);
         app.switch_to(b);
-        app.prompt = Prompt::SwitchBuffer {
-            input: String::new(),
-            cursor: 0,
-            selected: 0,
-        };
+        app.prompt = Some(emacs::prompt::PromptEdit::new(
+            CricrPromptKind::SwitchBuffer,
+        ));
         let names: Vec<String> = app
             .switch_candidates("")
             .into_iter()
@@ -6569,23 +6380,14 @@ mod tests {
     }
 
     fn prompt_input(app: &App) -> String {
-        match &app.prompt {
-            Prompt::SwitchBuffer { input, .. }
-            | Prompt::BrowseUrl { input, .. }
-            | Prompt::KillBuffer { input, .. }
-            | Prompt::Topic { input, .. } => input.clone(),
-            Prompt::None => String::new(),
-        }
+        app.prompt
+            .as_ref()
+            .map(|edit| edit.input.clone())
+            .unwrap_or_default()
     }
 
     fn prompt_cursor(app: &App) -> usize {
-        match &app.prompt {
-            Prompt::SwitchBuffer { cursor, .. }
-            | Prompt::BrowseUrl { cursor, .. }
-            | Prompt::KillBuffer { cursor, .. }
-            | Prompt::Topic { cursor, .. } => *cursor,
-            Prompt::None => 0,
-        }
+        app.prompt.as_ref().map(|edit| edit.cursor).unwrap_or(0)
     }
 
     #[test]

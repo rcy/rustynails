@@ -4,6 +4,250 @@
 //! prompt's input string and cursor, independent of what the prompt means.
 //! Programs keep their own prompt kinds and decide what `RET` does.
 
+/// The shared, editable state of an active minibuffer prompt.
+#[derive(Debug, Clone)]
+pub struct PromptEdit<K> {
+    pub kind: K,
+    pub input: String,
+    pub cursor: usize,
+    pub selected: Option<usize>,
+    pub candidates: Vec<String>,
+    pub mark: Option<usize>,
+    pub last_yank: Option<(usize, usize)>,
+    pub cx: bool,
+}
+
+impl<K> PromptEdit<K> {
+    pub fn new(kind: K) -> Self {
+        PromptEdit {
+            kind,
+            input: String::new(),
+            cursor: 0,
+            selected: None,
+            candidates: Vec::new(),
+            mark: None,
+            last_yank: None,
+            cx: false,
+        }
+    }
+
+    pub fn with_input(kind: K, input: String) -> Self {
+        let cursor = input.chars().count();
+        PromptEdit {
+            kind,
+            input,
+            cursor,
+            selected: None,
+            candidates: Vec::new(),
+            mark: None,
+            last_yank: None,
+            cx: false,
+        }
+    }
+
+    pub fn insert_char(&mut self, c: char) -> bool {
+        let mut buf = [0u8; 4];
+        self.insert_str(c.encode_utf8(&mut buf));
+        true
+    }
+
+    pub fn insert_str(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        insert(&mut self.input, &mut self.cursor, &mut self.mark, text);
+        self.reset_selection();
+        true
+    }
+
+    pub fn delete_backward(&mut self) -> bool {
+        let removed = delete_backward(&mut self.input, &mut self.cursor, &mut self.mark);
+        if removed.is_some() {
+            self.reset_selection();
+        }
+        removed.is_some()
+    }
+
+    pub fn delete_forward(&mut self) -> bool {
+        let removed = delete_forward(&mut self.input, &mut self.cursor, &mut self.mark);
+        if removed.is_some() {
+            self.reset_selection();
+        }
+        removed.is_some()
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        move_cursor(&self.input, &mut self.cursor, delta);
+    }
+
+    pub fn cursor_start(&mut self) {
+        cursor_start(&mut self.cursor);
+    }
+
+    pub fn cursor_end(&mut self) {
+        cursor_end(&self.input, &mut self.cursor);
+    }
+
+    pub fn forward_word(&mut self) {
+        forward_word(&self.input, &mut self.cursor);
+    }
+
+    pub fn backward_word(&mut self) {
+        backward_word(&self.input, &mut self.cursor);
+    }
+
+    pub fn transpose_chars(&mut self) -> bool {
+        let changed = transpose_chars(&mut self.input, &mut self.cursor);
+        if changed {
+            self.reset_selection();
+        }
+        changed
+    }
+
+    pub fn transpose_words(&mut self) -> bool {
+        let changed = transpose_words(&mut self.input, &mut self.cursor);
+        if changed {
+            self.reset_selection();
+        }
+        changed
+    }
+
+    pub fn case_word(&mut self, up: bool) -> bool {
+        let changed = case_word(&mut self.input, &mut self.cursor, &mut self.mark, up);
+        if changed.is_some() {
+            self.reset_selection();
+        }
+        changed.is_some()
+    }
+
+    pub fn capitalize_word(&mut self) -> bool {
+        let changed = capitalize_word(&mut self.input, &mut self.cursor, &mut self.mark);
+        if changed.is_some() {
+            self.reset_selection();
+        }
+        changed.is_some()
+    }
+
+    pub fn kill_line(&mut self) -> Option<String> {
+        let killed = kill_line(&mut self.input, &mut self.cursor, &mut self.mark);
+        if killed.is_some() {
+            self.reset_selection();
+        }
+        killed
+    }
+
+    pub fn backward_kill_word(&mut self) -> Option<String> {
+        let killed = backward_kill_word(&mut self.input, &mut self.cursor, &mut self.mark);
+        if killed.is_some() {
+            self.reset_selection();
+        }
+        killed
+    }
+
+    pub fn kill_word(&mut self) -> Option<String> {
+        let killed = kill_word(&mut self.input, &mut self.cursor, &mut self.mark);
+        if killed.is_some() {
+            self.reset_selection();
+        }
+        killed
+    }
+
+    pub fn kill_region(&mut self) -> Option<String> {
+        let killed = kill_region(&mut self.input, &mut self.cursor, &mut self.mark);
+        if killed.is_some() {
+            self.reset_selection();
+        }
+        killed
+    }
+
+    pub fn copy_region(&self) -> Option<String> {
+        copy_region(&self.input, self.cursor, self.mark)
+    }
+
+    pub fn set_mark(&mut self) {
+        set_mark(&mut self.mark, self.cursor);
+    }
+
+    pub fn exchange_point_and_mark(&mut self) -> bool {
+        exchange_point_and_mark(&mut self.cursor, &mut self.mark)
+    }
+
+    pub fn yank(&mut self, text: &str) -> (usize, usize) {
+        let start = self.cursor.min(self.input.chars().count());
+        insert(&mut self.input, &mut self.cursor, &mut self.mark, text);
+        let end = start + text.chars().count();
+        self.last_yank = Some((start, end));
+        self.reset_selection();
+        (start, end)
+    }
+
+    pub fn yank_pop(&mut self, text: &str) -> Option<(usize, usize)> {
+        let (start, end) = self.last_yank?;
+        let (start, end) = replace_range(&mut self.input, start, end, text);
+        self.cursor = end;
+        self.last_yank = Some((start, end));
+        self.mark = None;
+        self.reset_selection();
+        Some((start, end))
+    }
+
+    pub fn move_selection(&mut self, count: usize, delta: isize) {
+        if count == 0 {
+            self.selected = Some(0);
+            return;
+        }
+        let next = self.selected_index(count) as isize + delta;
+        self.selected = Some(next.clamp(0, count as isize - 1) as usize);
+    }
+
+    pub fn selected_index(&self, count: usize) -> usize {
+        self.selected.unwrap_or(0).min(count.saturating_sub(1))
+    }
+
+    pub fn reset_selection(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn set_input(&mut self, text: &str) {
+        self.input = text.to_string();
+        self.cursor = self.input.chars().count();
+        self.reset_selection();
+    }
+
+    /// Replace the typed text with a completion and move the cursor to its end.
+    pub fn apply_completion(&mut self, completion: &str) {
+        self.input = completion.to_string();
+        self.cursor = completion.chars().count();
+        self.selected = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.selected = None;
+        self.candidates.clear();
+        self.mark = None;
+        self.last_yank = None;
+        self.cx = false;
+    }
+}
+
+/// Format an active prompt as `(prompt line, cursor column, candidates,
+/// selected index)`.
+pub fn view<K>(
+    prefix: &str,
+    edit: &PromptEdit<K>,
+    candidates: Vec<String>,
+) -> (String, usize, Vec<String>, usize) {
+    let selected = edit.selected_index(candidates.len());
+    (
+        format!("{prefix}{}", edit.input),
+        prefix.chars().count() + edit.cursor,
+        candidates,
+        selected,
+    )
+}
+
 /// The mark and point as an ordered, non-empty character range.
 pub fn region(mark: Option<usize>, cursor: usize) -> Option<(usize, usize)> {
     let mark = mark?;

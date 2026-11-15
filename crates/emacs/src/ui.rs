@@ -3,7 +3,7 @@
 //! Programs keep their own layout and widgets; these helpers translate the
 //! editor's UI-independent [`Style`] and [`Line`] types into ratatui cells.
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
 use ratatui::text::{Line as RLine, Span as RSpan, Text};
 use ratatui::widgets::Paragraph;
@@ -11,6 +11,7 @@ use ratatui::Frame;
 
 use crate::buffer::{Color, Line, Pos, Style};
 use crate::search::{Search, SearchDirection};
+use crate::window::{Divider, SplitAxis, WindowId, WindowTree};
 
 /// Where to draw the point. During a forward isearch Emacs leaves point at the
 /// end of the match; backward searches leave it at the beginning.
@@ -187,6 +188,78 @@ pub fn rstyle(style: Style) -> RStyle {
         out = out.add_modifier(Modifier::REVERSED);
     }
     out
+}
+
+/// Lay out a window tree into `(window id, buffer area, mode-line area)`
+/// panes, collecting the draggable dividers.
+pub fn collect_panes(
+    tree: &WindowTree,
+    area: Rect,
+    path: &mut Vec<usize>,
+    out: &mut Vec<(WindowId, Rect, Rect)>,
+    dividers: &mut Vec<Divider>,
+) {
+    match tree {
+        WindowTree::Leaf(id) => {
+            let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
+            out.push((*id, rows[0], rows[1]));
+        }
+        WindowTree::Split {
+            axis,
+            first_weight,
+            second_weight,
+            first,
+            second,
+        } => {
+            let chunks = match axis {
+                SplitAxis::Below => Layout::vertical([
+                    Constraint::Fill(*first_weight),
+                    Constraint::Fill(*second_weight),
+                ])
+                .split(area),
+                SplitAxis::Right => Layout::horizontal([
+                    Constraint::Fill(*first_weight),
+                    Constraint::Length(1),
+                    Constraint::Fill(*second_weight),
+                ])
+                .split(area),
+            };
+            let divider_rect = match axis {
+                SplitAxis::Below => Rect {
+                    x: chunks[0].x,
+                    y: chunks[0].y + chunks[0].height.saturating_sub(1),
+                    width: chunks[0].width,
+                    height: 1,
+                },
+                SplitAxis::Right => chunks[1],
+            };
+            dividers.push(Divider {
+                axis: *axis,
+                rect: divider_rect,
+                container: area,
+                path: path.clone(),
+            });
+            path.push(0);
+            collect_panes(first, chunks[0], path, out, dividers);
+            path.pop();
+            path.push(1);
+            let second_area = match axis {
+                SplitAxis::Below => chunks[1],
+                SplitAxis::Right => chunks[2],
+            };
+            collect_panes(second, second_area, path, out, dividers);
+            path.pop();
+        }
+    }
+}
+
+/// Draw the vertical divider between side-by-side windows.
+pub fn draw_vertical_border(frame: &mut Frame, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lines = vec![RLine::from("│"); area.height as usize];
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
 /// Everything the shared minibuffer renderer needs.

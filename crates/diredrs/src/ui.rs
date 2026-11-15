@@ -6,7 +6,7 @@ use ratatui::text::{Line as RLine, Span as RSpan, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, Divider, Prompt, SplitAxis, WindowId, WindowTree, WindowView};
+use crate::app::{App, Prompt, SplitAxis, WindowId, WindowView};
 use crate::buffer::Style;
 use emacs::ui::*;
 
@@ -89,75 +89,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             show_prompt_cursor: true,
         },
     );
-}
-
-fn collect_panes(
-    tree: &WindowTree,
-    area: Rect,
-    path: &mut Vec<usize>,
-    out: &mut Vec<(WindowId, Rect, Rect)>,
-    dividers: &mut Vec<Divider>,
-) {
-    match tree {
-        WindowTree::Leaf(id) => {
-            let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
-            out.push((*id, rows[0], rows[1]));
-        }
-        WindowTree::Split {
-            axis,
-            first_weight,
-            second_weight,
-            first,
-            second,
-        } => {
-            let chunks = match axis {
-                SplitAxis::Below => Layout::vertical([
-                    Constraint::Fill(*first_weight),
-                    Constraint::Fill(*second_weight),
-                ])
-                .split(area),
-                SplitAxis::Right => Layout::horizontal([
-                    Constraint::Fill(*first_weight),
-                    Constraint::Length(1),
-                    Constraint::Fill(*second_weight),
-                ])
-                .split(area),
-            };
-            let divider_rect = match axis {
-                SplitAxis::Below => Rect {
-                    x: chunks[0].x,
-                    y: chunks[0].y + chunks[0].height.saturating_sub(1),
-                    width: chunks[0].width,
-                    height: 1,
-                },
-                SplitAxis::Right => chunks[1],
-            };
-            dividers.push(Divider {
-                axis: *axis,
-                rect: divider_rect,
-                container: area,
-                path: path.clone(),
-            });
-            path.push(0);
-            collect_panes(first, chunks[0], path, out, dividers);
-            path.pop();
-            path.push(1);
-            let second_area = match axis {
-                SplitAxis::Below => chunks[1],
-                SplitAxis::Right => chunks[2],
-            };
-            collect_panes(second, second_area, path, out, dividers);
-            path.pop();
-        }
-    }
-}
-
-fn draw_vertical_border(frame: &mut Frame, area: Rect) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let lines = vec![RLine::from("│"); area.height as usize];
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
 const DIGIT_PATTERNS: [[&str; 5]; 10] = [

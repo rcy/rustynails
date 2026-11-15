@@ -28,9 +28,14 @@ The shared `emacs` crate owns the program-agnostic pieces:
 - `arg` — universal/numeric arguments
 - `kill` — kill/yank commands and clipboard mirroring
 - `input`, `killring`, `search`, `state` — editor state
-- `window` — window layout tree and helpers
+- `window` — window layout tree, splits, and helpers
+- `registry` — buffer ordering plus host hooks for switching and killing
 - `config` — the shared `[ui]` section
-- `theme`, `ui`, `text`, `clipboard` — faces, rendering, and small helpers
+- `theme`, `ui`, `text`, `clipboard` — faces, pane/minibuffer rendering, and
+  small helpers
+
+Both programs support Emacs-style window splitting (`C-x 2`, `C-x 3`,
+`C-x 0`, `C-x 1`, `C-x o`); cricr also supports `C-x 4 b`.
 
 Program-specific behavior stays in each binary crate.
 

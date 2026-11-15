@@ -1,0 +1,6 @@
+/target
+**/target
+**/*.rs.bk
+/contrib/
+/test-config.toml
+/colors_list.txt

@@ -5,6 +5,7 @@
 
 pub mod buffer;
 pub mod input;
+pub mod isearch;
 pub mod keymap;
 pub mod killring;
 pub mod prompt;

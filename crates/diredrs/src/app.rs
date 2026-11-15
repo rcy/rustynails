@@ -3419,7 +3419,7 @@ impl App {
             // Motion commands exit isearch and then perform their normal
             // action from the current match, like Emacs: forward searches
             // continue from the end of the match, backward ones from its start.
-            if isearch_motion(key) {
+            if emacs::isearch::is_motion(key) {
                 let direction = self.search.direction;
                 let match_end = self.search.match_end;
                 self.search.accept();
@@ -6235,95 +6235,13 @@ impl App {
     // ---- search ------------------------------------------------------------
 
     fn start_search(&mut self, direction: SearchDirection) {
-        let origin = self.current().buffer.point();
-        self.search.start(direction, origin);
-    }
-
-    fn search_run(&mut self, advance: bool) {
-        let query = self.search.query.clone();
-        if query.is_empty() {
-            return;
-        }
-        let direction = self.search.direction;
-        let point = self.current().buffer.point();
-        let mut from = if advance {
-            step_point(point, direction)
-        } else if let Some(origin) = self.search.origin {
-            if point == origin && self.search.failed {
-                origin
-            } else {
-                point
-            }
-        } else {
-            point
-        };
-        if !advance && direction == SearchDirection::Backward {
-            let needle_len = query.to_lowercase().chars().count();
-            from = Pos::new(from.row, from.col + needle_len);
-        }
-        let forward = direction == SearchDirection::Forward;
-        match self.current().buffer.search(&query, from, forward) {
-            Some((pos, len)) => {
-                self.current_mut().buffer.set_point(pos);
-                self.search.match_end = Some(Pos::new(pos.row, pos.col + len));
-                self.search.failed = false;
-            }
-            None => self.search.failed = true,
-        }
+        let i = self.current;
+        emacs::isearch::start(&self.buffers[i].buffer, &mut self.search, direction);
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Char('g') if ctrl => self.cancel_search(),
-            KeyCode::Char('s') if ctrl => {
-                self.search.direction = SearchDirection::Forward;
-                if self.search.query.is_empty() {
-                    if let Some(last) = self.search.last_query.clone() {
-                        self.search.query = last;
-                    }
-                }
-                self.search_run(true);
-            }
-            KeyCode::Char('r') if ctrl => {
-                self.search.direction = SearchDirection::Backward;
-                if self.search.query.is_empty() {
-                    if let Some(last) = self.search.last_query.clone() {
-                        self.search.query = last;
-                    }
-                }
-                self.search_run(true);
-            }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.search.query.push(c);
-                self.search_run(false);
-            }
-            KeyCode::Backspace => {
-                self.search.query.pop();
-                self.search_run(false);
-            }
-            KeyCode::Enter => {
-                let end = if self.search.direction == SearchDirection::Forward {
-                    self.search.match_end
-                } else {
-                    None
-                };
-                self.search.accept();
-                if let Some(end) = end {
-                    self.current_mut().buffer.set_point(end);
-                }
-            }
-            KeyCode::Esc => self.cancel_search(),
-            _ => {}
-        }
-    }
-
-    fn cancel_search(&mut self) {
-        if let Some(origin) = self.search.cancel() {
-            self.current_mut().buffer.set_point(origin);
-        }
+        let i = self.current;
+        emacs::isearch::handle_key(&mut self.buffers[i].buffer, &mut self.search, key);
     }
 
     // ---- paste -------------------------------------------------------------
@@ -6855,32 +6773,6 @@ fn visible_candidates(candidates: Vec<String>, selected: usize) -> (Vec<String>,
 }
 
 /// Whether `key` is a motion command that should leave isearch and run.
-fn isearch_motion(key: KeyEvent) -> bool {
-    use Action::*;
-    matches!(
-        keymap::translate(key),
-        ForwardChar
-            | BackwardChar
-            | NextLine
-            | PrevLine
-            | BeginningOfLine
-            | EndOfLine
-            | ForwardWord
-            | BackwardWord
-            | BeginningOfBuffer
-            | EndOfBuffer
-            | PageUp
-            | PageDown
-    )
-}
-
-fn step_point(pos: Pos, direction: SearchDirection) -> Pos {
-    match direction {
-        SearchDirection::Forward => Pos::new(pos.row, pos.col + 1),
-        SearchDirection::Backward => Pos::new(pos.row, pos.col.saturating_sub(1)),
-    }
-}
-
 /// Byte offset of the `idx`-th char in `s`, clamped to the end.
 fn char_to_byte(s: &str, idx: usize) -> usize {
     s.char_indices().nth(idx).map(|(i, _)| i).unwrap_or(s.len())

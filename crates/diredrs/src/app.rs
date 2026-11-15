@@ -11,7 +11,6 @@ use ratatui::backend::Backend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
 
-use crate::buffer::{Buffer, Color, Line, Pos, Style};
 use crate::buffer_menu::{BufferMenu, BufferMenuEntry, MenuMark};
 use crate::config::Config;
 use crate::dired::{Dired, Mark, SortKey};
@@ -23,6 +22,7 @@ use crate::shell;
 use crate::syntax;
 use crate::ui;
 use emacs::arg::ArgState;
+use emacs::buffer::{Buffer, Color, Line, Pos, Style};
 use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::kill::{KillOutcome, KillState};
@@ -3056,7 +3056,7 @@ impl App {
                     return;
                 }
                 let latched = self.pasting_until.is_some_and(|t| Instant::now() < t);
-                let ch = paste_char(&key);
+                let ch = emacs::paste::char_for(&key);
                 if paste::is_paste(paste::pending_events(), latched, ch.is_some()) {
                     let mut text = String::new();
                     if let Some(c) = ch {
@@ -3108,7 +3108,7 @@ impl App {
             }
             match event::read() {
                 Ok(TermEvent::Key(key)) if key.kind != KeyEventKind::Release => {
-                    if let Some(c) = paste_char(&key) {
+                    if let Some(c) = emacs::paste::char_for(&key) {
                         text.push(c);
                     }
                 }
@@ -5687,20 +5687,6 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-}
-
-/// The text a key contributes to a paste, if any (printable characters,
-/// Enter, and Tab). Modifier and navigation keys contribute nothing.
-fn paste_char(key: &KeyEvent) -> Option<char> {
-    use crossterm::event::{KeyCode, KeyModifiers};
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    match key.code {
-        KeyCode::Char(c) if !ctrl && !alt => Some(c),
-        KeyCode::Enter => Some('\n'),
-        KeyCode::Tab => Some('\t'),
-        _ => None,
-    }
 }
 
 /// Move a `FindFile` candidate selection: `None` means "use the typed input".
@@ -9382,30 +9368,6 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn paste_char_maps_text_keys_only() {
-        assert_eq!(
-            paste_char(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
-            Some('a')
-        );
-        assert_eq!(
-            paste_char(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Some('\n')
-        );
-        assert_eq!(
-            paste_char(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            Some('\t')
-        );
-        assert_eq!(
-            paste_char(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
-            None
-        );
-        assert_eq!(
-            paste_char(&KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
-            None
-        );
     }
 
     #[test]

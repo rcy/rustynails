@@ -274,7 +274,7 @@ fn draw_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::{Color, Pos, Style};
+    use emacs::buffer::{Color, Pos, Style};
     use emacs::search::{Search, SearchDirection};
 
     #[test]

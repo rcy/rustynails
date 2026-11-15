@@ -1,7 +1,9 @@
 //! Configuration shared by the programs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::theme::Background;
@@ -13,6 +15,20 @@ pub fn default_path(project: &str, file: &str) -> PathBuf {
     } else {
         PathBuf::from(file)
     }
+}
+
+/// Load a TOML config, writing `template` first when the file does not exist.
+pub fn load_or_create<T: DeserializeOwned>(path: &Path, template: &str) -> Result<T> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(path, template)
+            .with_context(|| format!("writing template config to {}", path.display()))?;
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading config from {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing config from {}", path.display()))
 }
 
 /// The `[ui]` section common to every program. Each program's configuration
@@ -77,6 +93,27 @@ mod tests {
     fn default_path_uses_the_file_name() {
         let path = default_path("rust-emacs-test", "test.toml");
         assert!(path.ends_with("test.toml"));
+    }
+
+    #[test]
+    fn load_or_create_writes_and_parses_a_template() {
+        #[derive(Deserialize)]
+        struct TestConfig {
+            value: u32,
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "rust-emacs-config-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config: TestConfig = load_or_create(&path, "value = 7\n").unwrap();
+        assert_eq!(config.value, 7);
+        assert!(path.exists());
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

@@ -16,10 +16,10 @@ use cricr_irc::commands::{self, LocalCommand, ParsedInput};
 use cricr_irc::message::Tag;
 use cricr_irc::{ClientCommand, ClientConfig, ClientHandle, Event};
 
-use crate::buffer::{extract_url, Buffer, Color, Line, Pos, Span, Style};
 use crate::config::Config;
 use crate::history;
 use emacs::arg::ArgState;
+use emacs::buffer::{extract_url, Buffer, Color, Line, Pos, Span, Style};
 use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::kill::{KillOutcome, KillState};
@@ -3902,11 +3902,11 @@ impl App {
         // promote a lone space; a paste burst holds typed text that must keep
         // its spaces even while Ctrl is still held after Ctrl+V.
         #[cfg(windows)]
-        promote_alacritty_ctrl_space(&mut batch, keymap::ctrl_is_down());
+        emacs::paste::promote_ctrl_space_in_batch(&mut batch, keymap::ctrl_is_down());
         // A burst carrying a newline followed by more input is a paste (e.g. on
         // Windows, where bracketed paste is not available); the latch keeps a
         // paste that is split across drains folding.
-        let multiline = is_multiline_paste(&batch);
+        let multiline = emacs::paste::is_multiline_paste(&batch);
         let pasting = multiline || self.pasting_until.is_some_and(|t| now < t);
         if pasting {
             self.pasting_until = Some(now + PASTE_LATCH);
@@ -4188,58 +4188,6 @@ fn title_sequence(title: &str) -> String {
         .take(120)
         .collect();
     format!("\u{1b}]2;{sanitized}\u{7}")
-}
-
-/// Whether a drained burst of terminal events is a multiline paste: it carries
-/// an Enter that is not the last key press, i.e. a newline with more input after
-/// it. A typed Enter is always the last key in its burst.
-fn is_multiline_paste(batch: &[TermEvent]) -> bool {
-    let keys: Vec<&crossterm::event::KeyEvent> = batch
-        .iter()
-        .filter_map(|event| match event {
-            TermEvent::Key(key) if key.kind != KeyEventKind::Release => Some(key),
-            _ => None,
-        })
-        .collect();
-    keys.iter()
-        .enumerate()
-        .any(|(i, key)| key.code == crossterm::event::KeyCode::Enter && i + 1 < keys.len())
-}
-
-/// Promote a lone plain Space to `C-SPC` when Alacritty on Windows has lost the
-/// control modifier. Multi-key bursts (pastes) are left alone so their spaces
-/// are inserted normally.
-#[cfg(windows)]
-fn promote_alacritty_ctrl_space(batch: &mut [TermEvent], ctrl_down: bool) {
-    if !ctrl_down {
-        return;
-    }
-    let mut found = None;
-    for (i, event) in batch.iter().enumerate() {
-        match event {
-            TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
-                if found.is_some() {
-                    return;
-                }
-                found = Some(i);
-            }
-            TermEvent::Paste(_) => return,
-            _ => {}
-        }
-    }
-    let Some(i) = found else {
-        return;
-    };
-    if let TermEvent::Key(key) = &mut batch[i] {
-        if key.code == crossterm::event::KeyCode::Char(' ')
-            && !key
-                .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL)
-            && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT)
-        {
-            key.modifiers |= crossterm::event::KeyModifiers::CONTROL;
-        }
-    }
 }
 
 /// Give a bare host (`example.com`) a scheme so the OS opener treats it as a
@@ -5617,9 +5565,13 @@ mod tests {
         let ch = |c: char| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         let enter = || TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         // A typed letter then Enter: Enter is last, so it's not a paste.
-        assert!(!is_multiline_paste(&[ch('a'), enter()]));
+        assert!(!emacs::paste::is_multiline_paste(&[ch('a'), enter()]));
         // A multiline paste: the newline is followed by more text.
-        assert!(is_multiline_paste(&[ch('a'), enter(), ch('b')]));
+        assert!(emacs::paste::is_multiline_paste(&[
+            ch('a'),
+            enter(),
+            ch('b')
+        ]));
     }
 
     #[test]
@@ -5681,7 +5633,7 @@ mod tests {
         let ch = |c: char| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
 
         let mut lone = vec![space()];
-        promote_alacritty_ctrl_space(&mut lone, true);
+        emacs::paste::promote_ctrl_space_in_batch(&mut lone, true);
         let TermEvent::Key(key) = &lone[0] else {
             panic!("expected key");
         };
@@ -5689,7 +5641,7 @@ mod tests {
 
         // A pasted burst must keep its spaces as typed text.
         let mut burst = vec![ch('r'), ch('e'), space(), ch('d')];
-        promote_alacritty_ctrl_space(&mut burst, true);
+        emacs::paste::promote_ctrl_space_in_batch(&mut burst, true);
         let TermEvent::Key(key) = &burst[2] else {
             panic!("expected key");
         };
@@ -5697,7 +5649,7 @@ mod tests {
 
         // Without Ctrl held, a lone space stays a space.
         let mut plain = vec![space()];
-        promote_alacritty_ctrl_space(&mut plain, false);
+        emacs::paste::promote_ctrl_space_in_batch(&mut plain, false);
         let TermEvent::Key(key) = &plain[0] else {
             panic!("expected key");
         };

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 
 use crate::shell::ShellProgram;
@@ -45,18 +45,7 @@ cursor_bg = "yellow"    # cursor background color
 impl Config {
     /// Load configuration from `path`, writing a template if it does not exist.
     pub fn load(path: &Path) -> Result<Config> {
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            std::fs::write(path, TEMPLATE)
-                .with_context(|| format!("writing template config to {}", path.display()))?;
-        }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config from {}", path.display()))?;
-        let config: Config = toml::from_str(&text)
-            .with_context(|| format!("parsing config from {}", path.display()))?;
-        Ok(config)
+        emacs::config::load_or_create(path, TEMPLATE)
     }
 }
 

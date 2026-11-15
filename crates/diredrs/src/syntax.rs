@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::buffer::{Line, Span, Style};
+use emacs::buffer::{Line, Span, Style};
 use emacs::theme::SyntaxFaces;
 
 /// A highlightable language.

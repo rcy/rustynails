@@ -7,7 +7,7 @@
 //! 00000000: 7f45 4c46 0201 0100 0000 0000 0000 0000  .ELF............
 //! ```
 
-use crate::buffer::{Color, Line, Span, Style};
+use emacs::buffer::{Color, Line, Span, Style};
 
 /// At most this many bytes are rendered, so opening a huge binary stays
 /// responsive. The windowing of larger files is future work.

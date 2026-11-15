@@ -3,7 +3,7 @@
 //! The menu is a read-only buffer listing every other buffer with Emacs's
 //! `C R M Buffer Size Mode File` columns.
 
-use crate::buffer::{Line, Span};
+use emacs::buffer::{Line, Span};
 use emacs::theme::Theme;
 
 const NAME_MIN_WIDTH: usize = 19;

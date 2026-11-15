@@ -2,7 +2,6 @@
 //! editing and incremental search.
 
 mod app;
-mod buffer;
 mod config;
 mod history;
 mod ui;

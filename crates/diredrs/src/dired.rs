@@ -11,8 +11,8 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 
-use crate::buffer::{Line, Span, Style};
 use crate::disk;
+use emacs::buffer::{Line, Span, Style};
 use emacs::theme::Theme;
 
 /// Rows occupied by the directory header line.

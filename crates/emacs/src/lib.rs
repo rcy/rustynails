@@ -13,6 +13,7 @@ pub mod isearch;
 pub mod keymap;
 pub mod kill;
 pub mod killring;
+pub mod paste;
 pub mod prefix;
 pub mod prompt;
 pub mod registry;

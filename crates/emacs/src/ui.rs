@@ -253,6 +253,68 @@ pub fn collect_panes(
     }
 }
 
+/// The pane layout for one frame, plus the minibuffer area.
+pub struct FrameLayout {
+    pub panes: Vec<(WindowId, Rect, Rect)>,
+    pub dividers: Vec<Divider>,
+    pub minibuffer: Rect,
+}
+
+/// Split a frame into panes, mode lines, dividers, and the minibuffer.
+pub fn layout_frame(area: Rect, tree: &WindowTree, minibuffer_height: u16) -> FrameLayout {
+    let rows = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(minibuffer_height.max(1)),
+    ])
+    .split(area);
+    let mut panes = Vec::new();
+    let mut dividers = Vec::new();
+    let mut path = Vec::new();
+    collect_panes(tree, rows[0], &mut path, &mut panes, &mut dividers);
+    FrameLayout {
+        panes,
+        dividers,
+        minibuffer: rows[1],
+    }
+}
+
+/// The common fields of a window mode line.
+pub struct ModeLineView<'a> {
+    pub number: Option<u8>,
+    pub name: &'a str,
+    pub mode: &'a str,
+    pub line: usize,
+    pub minor: &'a str,
+    pub active: bool,
+}
+
+/// Draw a window's mode line, with optional program-specific extras.
+pub fn draw_mode_line(
+    frame: &mut Frame,
+    area: Rect,
+    view: ModeLineView<'_>,
+    extra: impl FnOnce(&mut Vec<RSpan>, RStyle),
+) {
+    let base = if view.active {
+        RStyle::default().add_modifier(Modifier::REVERSED)
+    } else {
+        RStyle::default().add_modifier(Modifier::REVERSED | Modifier::DIM)
+    };
+    let number = view
+        .number
+        .map(|number| number.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let mut spans = vec![RSpan::styled(
+        format!(
+            " {number}  {}  ({}){}  L{} ",
+            view.name, view.mode, view.minor, view.line
+        ),
+        base,
+    )];
+    extra(&mut spans, base);
+    frame.render_widget(Paragraph::new(RLine::from(spans)).style(base), area);
+}
+
 /// Draw the vertical divider between side-by-side windows.
 pub fn draw_vertical_border(frame: &mut Frame, area: Rect) {
     if area.width == 0 || area.height == 0 {
@@ -413,6 +475,18 @@ pub fn rcolor(color: Color) -> RColor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_layout_splits_panes_and_minibuffer() {
+        let layout = layout_frame(Rect::new(0, 0, 80, 24), &WindowTree::Leaf(1), 2);
+        assert_eq!(layout.minibuffer, Rect::new(0, 22, 80, 2));
+        assert_eq!(layout.panes.len(), 1);
+        let (id, buffer_area, mode_area) = layout.panes[0];
+        assert_eq!(id, 1);
+        assert_eq!(buffer_area, Rect::new(0, 0, 80, 21));
+        assert_eq!(mode_area, Rect::new(0, 21, 80, 1));
+        assert!(layout.dividers.is_empty());
+    }
 
     #[test]
     fn wraps_cells_without_losing_characters() {

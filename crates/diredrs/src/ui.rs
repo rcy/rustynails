@@ -1,7 +1,6 @@
 //! Rendering with ratatui.
 
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style as RStyle};
+use ratatui::layout::Rect;
 use ratatui::text::{Line as RLine, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -11,20 +10,13 @@ use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.capture_echo_message();
-    let minibuffer = app.minibuffer_height().max(1);
-    let rows =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(minibuffer)]).split(frame.area());
+    let minibuffer_height = app.minibuffer_height();
+    let FrameLayout {
+        panes,
+        dividers,
+        minibuffer,
+    } = layout_frame(frame.area(), app.window_tree(), minibuffer_height);
 
-    let mut panes = Vec::new();
-    let mut dividers = Vec::new();
-    let mut path = Vec::new();
-    collect_panes(
-        app.window_tree(),
-        rows[0],
-        &mut path,
-        &mut panes,
-        &mut dividers,
-    );
     app.set_window_areas(
         panes
             .iter()
@@ -36,7 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .iter()
         .find(|(id, _, _)| *id == active_id)
         .map(|(_, buffer_area, _)| *buffer_area)
-        .unwrap_or(rows[0]);
+        .unwrap_or(frame.area());
     app.prepare_active_view(active_area.width as usize, active_area.height as usize);
 
     for &(id, buffer_area, mode_area) in &panes {
@@ -58,12 +50,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_buffer(frame, app, window.buffer, buffer_area, view, active);
         draw_mode_line(
             frame,
-            app,
-            window.buffer,
-            app.window_number(id),
-            view.point.row + 1,
             mode_area,
-            active,
+            ModeLineView {
+                number: app.window_number(id),
+                name: &app.mode_line_name_for(window.buffer),
+                mode: &app.mode_line_mode_for(window.buffer),
+                line: view.point.row + 1,
+                minor: "",
+                active,
+            },
+            |_, _| {},
         );
     }
     for divider in &dividers {
@@ -77,7 +73,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_minibuffer(
         frame,
-        rows[1],
+        minibuffer,
         MinibufferView {
             prompt: app.prompt_view(),
             completions: None,
@@ -165,33 +161,6 @@ fn draw_buffer(
     }
 
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
-}
-
-fn draw_mode_line(
-    frame: &mut Frame,
-    app: &App,
-    idx: usize,
-    number: Option<u8>,
-    line: usize,
-    area: Rect,
-    active: bool,
-) {
-    let base = if active {
-        RStyle::default().add_modifier(Modifier::REVERSED)
-    } else {
-        RStyle::default().add_modifier(Modifier::REVERSED | Modifier::DIM)
-    };
-    let number = number
-        .map(|number| number.to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let text = format!(
-        " {}  {}  ({})  L{} ",
-        number,
-        app.mode_line_name_for(idx),
-        app.mode_line_mode_for(idx),
-        line
-    );
-    frame.render_widget(Paragraph::new(RLine::from(text)).style(base), area);
 }
 
 #[cfg(test)]

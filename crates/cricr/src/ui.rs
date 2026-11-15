@@ -1,7 +1,6 @@
 //! Rendering with ratatui.
 
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style as RStyle};
+use ratatui::layout::Rect;
 use ratatui::text::{Line as RLine, Span as RSpan, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -11,20 +10,13 @@ use emacs::ui::*;
 use emacs::window::{SplitAxis, WindowView};
 
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
-    let minibuffer = app.minibuffer_height().max(1);
-    let rows =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(minibuffer)]).split(frame.area());
+    let minibuffer_height = app.minibuffer_height();
+    let FrameLayout {
+        panes,
+        dividers,
+        minibuffer,
+    } = layout_frame(frame.area(), app.window_tree(), minibuffer_height);
 
-    let mut panes = Vec::new();
-    let mut dividers = Vec::new();
-    let mut path = Vec::new();
-    collect_panes(
-        app.window_tree(),
-        rows[0],
-        &mut path,
-        &mut panes,
-        &mut dividers,
-    );
     app.set_window_areas(
         panes
             .iter()
@@ -36,7 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
         .iter()
         .find(|(id, _, _)| *id == active_id)
         .map(|(_, buffer_area, _)| *buffer_area)
-        .unwrap_or(rows[0]);
+        .unwrap_or(frame.area());
     app.prepare_active_view(active_area.width as usize, active_area.height as usize);
 
     let mut viewport = None;
@@ -60,14 +52,40 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
         if active {
             viewport = pane_viewport;
         }
+        let minor = if active && app.buffers[window.buffer].ignore_activity {
+            " Ignore"
+        } else {
+            ""
+        };
+        let entries = if active {
+            app.activity_entries()
+        } else {
+            Vec::new()
+        };
         draw_mode_line(
             frame,
-            app,
-            window.buffer,
-            app.window_number(id),
-            view.point.row + 1,
             mode_area,
-            active,
+            ModeLineView {
+                number: app.window_number(id),
+                name: &app.mode_line_name_for(window.buffer),
+                mode: &app.mode_line_mode_for(window.buffer),
+                line: view.point.row + 1,
+                minor,
+                active,
+            },
+            |spans, base| {
+                if !entries.is_empty() {
+                    spans.push(RSpan::styled(" ", base));
+                    spans.push(RSpan::styled("[", base));
+                    for (i, (name, style)) in entries.iter().enumerate() {
+                        if i > 0 {
+                            spans.push(RSpan::styled(",", base));
+                        }
+                        spans.push(RSpan::styled(name.clone(), track_style(base, *style)));
+                    }
+                    spans.push(RSpan::styled("] ", base));
+                }
+            },
         );
     }
     for divider in &dividers {
@@ -81,7 +99,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
     }
     draw_minibuffer(
         frame,
-        rows[1],
+        minibuffer,
         MinibufferView {
             prompt: app.prompt_view(),
             completions: app.completions.as_deref(),
@@ -251,57 +269,6 @@ fn draw_buffer(
         top,
         prompt_row: scrollback_end,
     })
-}
-
-fn draw_mode_line(
-    frame: &mut Frame,
-    app: &App,
-    idx: usize,
-    number: Option<u8>,
-    line: usize,
-    area: Rect,
-    active: bool,
-) {
-    let base = if active {
-        RStyle::default().add_modifier(Modifier::REVERSED)
-    } else {
-        RStyle::default().add_modifier(Modifier::REVERSED | Modifier::DIM)
-    };
-    let number = number
-        .map(|number| number.to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let minor = if active && app.buffers[idx].ignore_activity {
-        " Ignore"
-    } else {
-        ""
-    };
-    let mut spans = vec![RSpan::styled(
-        format!(
-            " {}  {}  ({}){minor}  L{} ",
-            number,
-            app.mode_line_name_for(idx),
-            app.mode_line_mode_for(idx),
-            line
-        ),
-        base,
-    )];
-
-    if active {
-        let entries = app.activity_entries();
-        if !entries.is_empty() {
-            spans.push(RSpan::styled(" ", base));
-            spans.push(RSpan::styled("[", base));
-            for (i, (name, style)) in entries.iter().enumerate() {
-                if i > 0 {
-                    spans.push(RSpan::styled(",", base));
-                }
-                spans.push(RSpan::styled(name.clone(), track_style(base, *style)));
-            }
-            spans.push(RSpan::styled("] ", base));
-        }
-    }
-
-    frame.render_widget(Paragraph::new(RLine::from(spans)).style(base), area);
 }
 
 #[cfg(test)]

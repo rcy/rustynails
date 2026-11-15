@@ -62,11 +62,7 @@ impl Config {
 
 /// The default location of the configuration file for this platform.
 pub fn default_path() -> PathBuf {
-    if let Some(proj) = directories::ProjectDirs::from("", "", "diredrs") {
-        proj.config_dir().join("diredrs.toml")
-    } else {
-        PathBuf::from("diredrs.toml")
-    }
+    emacs::config::default_path("diredrs", "diredrs.toml")
 }
 
 #[cfg(test)]

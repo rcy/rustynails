@@ -305,11 +305,7 @@ fn default_nick() -> String {
 
 /// The default location of the configuration file for this platform.
 pub fn default_path() -> PathBuf {
-    if let Some(proj) = directories::ProjectDirs::from("", "", "cricr") {
-        proj.config_dir().join("cricr.toml")
-    } else {
-        PathBuf::from("cricr.toml")
-    }
+    emacs::config::default_path("cricr", "cricr.toml")
 }
 
 #[cfg(test)]

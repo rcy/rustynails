@@ -7,21 +7,11 @@ mod config;
 mod history;
 mod ui;
 
-use std::io::stdout;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
+use emacs::terminal::{self, TerminalOptions};
 
 /// A standalone TUI IRC client with Emacs-style editing.
 #[derive(Debug, Parser)]
@@ -44,35 +34,18 @@ fn main() -> Result<()> {
 }
 
 async fn run(cfg: config::Config) -> Result<()> {
-    enable_raw_mode()?;
-    let mut out = stdout();
-    execute!(
-        out,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableFocusChange,
-        EnableMouseCapture
-    )?;
-    let backend = CrosstermBackend::new(out);
-    let mut terminal = Terminal::new(backend)?;
-
+    let options = TerminalOptions {
+        mouse: true,
+        focus: true,
+    };
+    let mut terminal = terminal::init(options)?;
     let result = run_app(&mut terminal, cfg).await;
-
-    disable_raw_mode().ok();
-    execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        DisableFocusChange,
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )
-    .ok();
-    terminal.show_cursor().ok();
+    terminal::restore(&mut terminal, options);
     result
 }
 
 async fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     cfg: config::Config,
 ) -> Result<()> {
     let (net_tx, net_rx) = tokio::sync::mpsc::unbounded_channel();

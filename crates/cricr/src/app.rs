@@ -153,6 +153,18 @@ pub struct Chan {
     pub topic: Option<String>,
 }
 
+impl emacs::registry::VisitOrder for Chan {
+    fn last_visited(&self) -> u64 {
+        self.last_visited
+    }
+}
+
+impl emacs::registry::Named for Chan {
+    fn name(&self) -> &str {
+        &self.target
+    }
+}
+
 /// A quiet spell after which activity in the buffer you are already viewing
 /// still gets an unread separator, so returning to the terminal shows where
 /// output resumed.
@@ -940,10 +952,7 @@ impl App {
 
     /// The name of the previously-current buffer (the `C-x b` default).
     pub fn previous_buffer_name(&self) -> String {
-        self.buffers
-            .get(self.previous)
-            .map(|b| b.target.clone())
-            .unwrap_or_default()
+        emacs::registry::previous_buffer_name(&self.buffers, self.previous)
     }
 
     /// Whether the terminal window currently has focus.
@@ -1164,7 +1173,9 @@ impl App {
             }
         }
         if self.current == idx {
-            if let Some(replacement) = self.replacement_after_kill(idx) {
+            if let Some(replacement) =
+                emacs::registry::replacement_after_kill(&self.buffers, self.previous, idx)
+            {
                 // Use the normal switch path so the replacement's visit order
                 // and point behave exactly as if the user had selected it.
                 self.switch_to(replacement);
@@ -1176,33 +1187,11 @@ impl App {
         } else if self.current == idx {
             self.current = idx.min(self.buffers.len().saturating_sub(1));
         }
-        self.previous = match index_after_removing(self.previous, idx) {
+        self.previous = match emacs::registry::index_after_removing(self.previous, idx) {
             Some(previous) if previous != self.current => previous,
-            _ => self
-                .most_recent_buffer_excluding(self.current)
+            _ => emacs::registry::most_recent_excluding(&self.buffers, self.current)
                 .unwrap_or(self.current),
         };
-    }
-
-    /// The buffer to show after killing `idx`: the one the user came from,
-    /// falling back to the most recently visited buffer.
-    fn replacement_after_kill(&self, idx: usize) -> Option<usize> {
-        let previous = self.previous;
-        if previous != idx && previous < self.buffers.len() {
-            return Some(previous);
-        }
-        self.most_recent_buffer_excluding(idx)
-    }
-
-    /// The most recently visited buffer other than `exclude`. Ties (buffers
-    /// that have never been visited) fall back to creation order.
-    fn most_recent_buffer_excluding(&self, exclude: usize) -> Option<usize> {
-        self.buffers
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != exclude)
-            .max_by_key(|(i, b)| (b.last_visited, std::cmp::Reverse(*i)))
-            .map(|(i, _)| i)
     }
 
     fn send(&mut self, server: usize, command: ClientCommand) {
@@ -1243,7 +1232,7 @@ impl App {
         // ...and the completion list from `dabbrev-completion`.
         self.completions = None;
         // ...and cancels an overdue-but-unshown prefix hint.
-        self.prefix_echo = None;
+        emacs::prefix::clear(&mut self.prefix_echo);
         if !matches!(self.prompt, Prompt::None) {
             self.handle_prompt_key(key);
             return;
@@ -1368,17 +1357,13 @@ impl App {
     }
 
     fn start_echo(&mut self, hint: &str) {
-        self.prefix_echo = Some((hint.to_string(), Instant::now() + PREFIX_ECHO_DELAY));
+        emacs::prefix::arm(&mut self.prefix_echo, hint, PREFIX_ECHO_DELAY);
     }
 
     /// Show the pending prefix hint once its delay has elapsed.
     fn echo_pending_prefix(&mut self, now: Instant) {
-        if let Some((hint, deadline)) = &self.prefix_echo {
-            if *deadline <= now {
-                let hint = hint.clone();
-                self.prefix_echo = None;
-                self.message = Some(hint);
-            }
+        if let Some(hint) = emacs::prefix::take_due(&mut self.prefix_echo, now) {
+            self.message = Some(hint);
         }
     }
 
@@ -3665,7 +3650,7 @@ impl App {
                 break;
             }
             let flash_deadline = self.copy_flash.map(|(_, deadline)| deadline);
-            let prefix_deadline = self.prefix_echo.as_ref().map(|(_, deadline)| *deadline);
+            let prefix_deadline = emacs::prefix::deadline(&self.prefix_echo);
             let reconnect_deadline = self.next_reconnect_deadline();
             tokio::select! {
                 Some((server, event)) = net_rx.recv() => {
@@ -3800,16 +3785,6 @@ impl App {
         self.buffers[i].buffer.insert_str(&inserted);
         // Make pasted text available to C-y / M-y.
         self.kill_ring.push(&inserted, false);
-    }
-}
-
-/// The index a buffer has after `removed` is deleted from the buffer vector.
-/// `None` means the index referred to the removed buffer.
-fn index_after_removing(index: usize, removed: usize) -> Option<usize> {
-    match index.cmp(&removed) {
-        std::cmp::Ordering::Less => Some(index),
-        std::cmp::Ordering::Equal => None,
-        std::cmp::Ordering::Greater => Some(index - 1),
     }
 }
 

@@ -77,6 +77,18 @@ pub struct Buf {
     last_visited: u64,
 }
 
+impl emacs::registry::VisitOrder for Buf {
+    fn last_visited(&self) -> u64 {
+        self.last_visited
+    }
+}
+
+impl emacs::registry::Named for Buf {
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DiredEdit {
     /// The original listing, restored when changes are aborted.
@@ -954,7 +966,7 @@ impl App {
         // identifies the same buffer.
         self.drawn_buffer = None;
         for window in &mut self.windows {
-            if let Some(buffer) = index_after_removing(window.buffer, idx) {
+            if let Some(buffer) = emacs::registry::index_after_removing(window.buffer, idx) {
                 window.buffer = buffer;
             }
             window.prev_buffers.retain(|entry| entry.buffer != idx);
@@ -970,7 +982,7 @@ impl App {
         for (id, entry) in replacements {
             let (buffer, view) = match entry {
                 Some(entry) => (
-                    index_after_removing(entry.buffer, idx).unwrap_or(fallback),
+                    emacs::registry::index_after_removing(entry.buffer, idx).unwrap_or(fallback),
                     entry.view,
                 ),
                 None => (fallback, fallback_view),
@@ -987,7 +999,7 @@ impl App {
             self.current = buffer;
             restore_view(&mut self.buffers[buffer].buffer, view);
             self.note_buffer_visit(buffer);
-        } else if let Some(buffer) = index_after_removing(self.current, idx) {
+        } else if let Some(buffer) = emacs::registry::index_after_removing(self.current, idx) {
             self.current = buffer;
         } else {
             self.current = fallback;
@@ -995,7 +1007,8 @@ impl App {
         if let Some(window) = self.windows.iter_mut().find(|w| w.id == self.active_window) {
             window.buffer = self.current;
         }
-        self.previous = index_after_removing(self.previous, idx).unwrap_or(fallback);
+        self.previous =
+            emacs::registry::index_after_removing(self.previous, idx).unwrap_or(fallback);
         if self.previous == self.current {
             let history_previous = self
                 .windows
@@ -3095,7 +3108,7 @@ impl App {
     /// confirmation message, or `M-w` indication once its delay has elapsed.
     /// Returns `None` when a timer fired instead of an event arriving.
     fn next_event(&mut self) -> Result<Option<TermEvent>> {
-        let prefix_deadline = self.prefix_echo.as_ref().map(|(_, deadline)| *deadline);
+        let prefix_deadline = emacs::prefix::deadline(&self.prefix_echo);
         let confirm_deadline = self.confirm_flash.as_ref().map(|(_, deadline)| *deadline);
         let flash_deadline = self.copy_flash.as_ref().map(|(_, deadline)| *deadline);
         let shell_deadline = self
@@ -3283,11 +3296,11 @@ impl App {
         self.copy_flash = None;
         // If the current prefix was already echoed, keep subsequent hints in
         // that sequence immediate instead of clearing and waiting again.
-        self.echo_immediate = self.prefix_echo.is_none()
+        self.echo_immediate = !emacs::prefix::is_pending(&self.prefix_echo)
             && self.message.is_some()
             && (self.prefix != Prefix::None || self.numeric_arg.is_some());
         // Any keystroke cancels an overdue-but-unshown prefix hint or overlay.
-        self.prefix_echo = None;
+        emacs::prefix::clear(&mut self.prefix_echo);
         self.show_window_numbers = false;
         let foreground_shell = self
             .shell_job
@@ -3462,12 +3475,12 @@ impl App {
         if self.echo_immediate {
             self.show_echo_hint(hint);
         } else {
-            self.prefix_echo = Some((hint.to_string(), Instant::now() + delay));
+            emacs::prefix::arm(&mut self.prefix_echo, hint, delay);
         }
     }
 
     fn show_echo_hint(&mut self, hint: &str) {
-        self.prefix_echo = None;
+        emacs::prefix::clear(&mut self.prefix_echo);
         self.message = Some(hint.to_string());
         if self.prefix == Prefix::MetaG {
             self.show_window_numbers = true;
@@ -3476,11 +3489,8 @@ impl App {
 
     /// Show the pending prefix hint once its delay has elapsed.
     fn echo_pending_prefix(&mut self, now: Instant) {
-        if let Some((hint, deadline)) = &self.prefix_echo {
-            if *deadline <= now {
-                let hint = hint.clone();
-                self.show_echo_hint(&hint);
-            }
+        if let Some(hint) = emacs::prefix::take_due(&mut self.prefix_echo, now) {
+            self.show_echo_hint(&hint);
         }
     }
 
@@ -5578,10 +5588,7 @@ impl App {
     }
 
     fn previous_buffer_name(&self) -> String {
-        self.buffers
-            .get(self.previous)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
+        emacs::registry::previous_buffer_name(&self.buffers, self.previous)
     }
 
     pub(crate) fn message_cursor(&self) -> Option<usize> {
@@ -6007,16 +6014,6 @@ fn destination_inside_source(src: &std::path::Path, to: &std::path::Path) -> boo
         path.to_path_buf()
     }
     normalize(to).starts_with(normalize(src))
-}
-
-/// The index a buffer has after `removed` is deleted from the buffer vector.
-/// `None` means the index referred to the removed buffer.
-fn index_after_removing(index: usize, removed: usize) -> Option<usize> {
-    match index.cmp(&removed) {
-        std::cmp::Ordering::Less => Some(index),
-        std::cmp::Ordering::Equal => None,
-        std::cmp::Ordering::Greater => Some(index - 1),
-    }
 }
 
 fn wdired_validate_name(name: &str) -> std::result::Result<(), String> {

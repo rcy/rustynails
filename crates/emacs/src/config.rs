@@ -1,8 +1,19 @@
 //! Configuration shared by the programs.
 
+use std::path::PathBuf;
+
 use serde::Deserialize;
 
 use crate::theme::Background;
+
+/// The default per-platform configuration path for `project`/`file`.
+pub fn default_path(project: &str, file: &str) -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("", "", project) {
+        proj.config_dir().join(file)
+    } else {
+        PathBuf::from(file)
+    }
+}
 
 /// The `[ui]` section common to every program. Each program's configuration
 /// embeds this type, so unfamiliar fields are simply ignored.
@@ -61,6 +72,12 @@ impl Default for UiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_path_uses_the_file_name() {
+        let path = default_path("rust-emacs-test", "test.toml");
+        assert!(path.ends_with("test.toml"));
+    }
 
     #[test]
     fn defaults_cover_both_programs() {

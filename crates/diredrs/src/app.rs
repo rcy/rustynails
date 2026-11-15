@@ -31,8 +31,7 @@ use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
 use emacs::window::{
-    buffer_char_size, capture_view, display_number, divider_drag_at, neighbor, remove_leaf,
-    restore_view, sensible_split_axis, split_leaf, window_ids, DividerDrag, WindowDirection,
+    buffer_char_size, capture_view, restore_view, sensible_split_axis, WindowDirection, WindowSet,
 };
 pub use emacs::window::{
     Divider, SplitAxis, Window, WindowHistoryEntry, WindowId, WindowTree, WindowView,
@@ -136,7 +135,7 @@ impl emacs::registry::BufferHost for App {
         buf.set_width(cols);
         buf.ensure_point_visible(height, margin);
         let view = capture_view(&self.buffers[new].buffer);
-        self.set_window_buffer(self.active_window, new, view);
+        self.set_window_buffer(self.active_window_id(), new, view);
     }
 
     fn revisiting_current_is_noop(&self) -> bool {
@@ -164,21 +163,7 @@ impl emacs::registry::BufferHost for App {
             self.message = Some("Shell command killed".to_string());
         }
         self.save_active_view();
-        // Choose every window's replacement from its own history before the
-        // buffer indices shift.
-        let replacements = self
-            .windows
-            .iter()
-            .filter(|window| window.buffer == idx)
-            .map(|window| {
-                let entry = window
-                    .prev_buffers
-                    .iter()
-                    .find(|entry| entry.buffer != idx && entry.buffer < self.buffers.len())
-                    .copied();
-                (window.id, entry)
-            })
-            .collect();
+        let replacements = self.windows.kill_replacements(idx, self.buffers.len());
         Ok(DiredKillData { replacements })
     }
 
@@ -194,36 +179,11 @@ impl emacs::registry::BufferHost for App {
     }
 
     fn after_remove(&mut self, idx: usize, data: Self::KillData) {
-        for window in &mut self.windows {
-            if let Some(buffer) = emacs::registry::index_after_removing(window.buffer, idx) {
-                window.buffer = buffer;
-            }
-            window.prev_buffers.retain(|entry| entry.buffer != idx);
-            for entry in &mut window.prev_buffers {
-                if entry.buffer > idx {
-                    entry.buffer -= 1;
-                }
-            }
-        }
         let fallback = idx.min(self.buffers.len().saturating_sub(1));
         let fallback_view = capture_view(&self.buffers[fallback].buffer);
-        let mut active_replacement = None;
-        for (id, entry) in data.replacements {
-            let (buffer, view) = match entry {
-                Some(entry) => (
-                    emacs::registry::index_after_removing(entry.buffer, idx).unwrap_or(fallback),
-                    entry.view,
-                ),
-                None => (fallback, fallback_view),
-            };
-            if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
-                window.buffer = buffer;
-                window.view = view;
-            }
-            if id == self.active_window {
-                active_replacement = Some((buffer, view));
-            }
-        }
+        let active_replacement =
+            self.windows
+                .remove_buffer(idx, fallback, fallback_view, data.replacements);
         if let Some((buffer, view)) = active_replacement {
             self.current = buffer;
             restore_view(&mut self.buffers[buffer].buffer, view);
@@ -233,24 +193,14 @@ impl emacs::registry::BufferHost for App {
         } else {
             self.current = fallback;
         }
-        if let Some(window) = self.windows.iter_mut().find(|w| w.id == self.active_window) {
-            window.buffer = self.current;
-        }
+        self.windows.set_active_buffer(self.current);
         self.previous =
             emacs::registry::index_after_removing(self.previous, idx).unwrap_or(fallback);
         if self.previous == self.current {
-            let history_previous = self
+            self.previous = self
                 .windows
-                .iter()
-                .find(|window| window.id == self.active_window)
-                .and_then(|window| {
-                    window
-                        .prev_buffers
-                        .iter()
-                        .find(|entry| entry.buffer != self.current)
-                        .map(|entry| entry.buffer)
-                });
-            self.previous = history_previous.unwrap_or(fallback);
+                .active_history_previous(self.current)
+                .unwrap_or(fallback);
         }
     }
 }
@@ -421,9 +371,6 @@ const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How many completion candidates the minibuffer shows at once.
 const PROMPT_CANDIDATE_ROWS: usize = 5;
 
-/// How many previous buffers each window remembers.
-const WINDOW_HISTORY_DEPTH: usize = 16;
-
 /// Top-level application.
 pub struct App {
     pub config: Config,
@@ -433,16 +380,7 @@ pub struct App {
     pub buffers: Vec<Buf>,
     pub current: usize,
     pub previous: usize,
-    pub(crate) windows: Vec<Window>,
-    pub(crate) active_window: WindowId,
-    pub(crate) window_tree: WindowTree,
-    /// Buffer areas from the last draw, used for directional movement.
-    window_areas: Vec<(WindowId, Rect)>,
-    dividers: Vec<Divider>,
-    divider_drag: Option<DividerDrag>,
-    /// Whether the idle `M-g` number overlay is showing.
-    show_window_numbers: bool,
-    next_window_id: WindowId,
+    pub(crate) windows: WindowSet,
     /// The active buffer index last painted, so a switch can force a full
     /// repaint instead of trusting ratatui's diff against a possibly-drifted
     /// terminal screen.
@@ -530,14 +468,7 @@ impl App {
             buffers: Vec::new(),
             current: 0,
             previous: 0,
-            windows: Vec::new(),
-            active_window: 0,
-            window_tree: WindowTree::Leaf(0),
-            window_areas: Vec::new(),
-            dividers: Vec::new(),
-            divider_drag: None,
-            show_window_numbers: false,
-            next_window_id: 1,
+            windows: WindowSet::empty(),
             drawn_buffer: None,
             visit_seq: 0,
             history: History::default(),
@@ -581,16 +512,7 @@ impl App {
             .set_content(scratch_lines().into_iter().map(Line::plain).collect());
         app.current = scratch;
         app.previous = scratch;
-        let id = app.next_window_id;
-        app.next_window_id += 1;
-        app.windows.push(Window {
-            id,
-            buffer: scratch,
-            view: capture_view(&app.buffers[scratch].buffer),
-            prev_buffers: Vec::new(),
-        });
-        app.active_window = id;
-        app.window_tree = WindowTree::Leaf(id);
+        app.windows = WindowSet::new(scratch, capture_view(&app.buffers[scratch].buffer));
         // Open a Dired buffer for the home directory and show it on boot.
         if let Some(home) = home_dir() {
             app.open_dired(home);
@@ -665,62 +587,42 @@ impl App {
     }
 
     pub(crate) fn window(&self, id: WindowId) -> Option<&Window> {
-        self.windows.iter().find(|w| w.id == id)
+        self.windows.window(id)
     }
 
     pub(crate) fn window_tree(&self) -> &WindowTree {
-        &self.window_tree
+        self.windows.tree()
     }
 
     pub(crate) fn active_window_id(&self) -> WindowId {
-        self.active_window
+        self.windows.active_id()
     }
 
     pub(crate) fn set_window_areas(&mut self, areas: Vec<(WindowId, Rect)>) {
-        self.window_areas = areas;
+        self.windows.set_areas(areas);
     }
 
     pub(crate) fn set_dividers(&mut self, dividers: Vec<Divider>) {
-        self.dividers = dividers;
+        self.windows.set_dividers(dividers);
     }
 
     pub(crate) fn show_window_numbers(&self) -> bool {
-        self.show_window_numbers
+        self.windows.show_numbers()
+    }
+
+    pub(crate) fn set_show_window_numbers(&mut self, show: bool) {
+        self.windows.set_show_numbers(show);
     }
 
     /// The displayed number for a window: 1-9, then 0 for the tenth window.
     pub(crate) fn window_number(&self, id: WindowId) -> Option<u8> {
-        let index = self.window_ids().iter().position(|window| *window == id)?;
-        display_number(index)
-    }
-
-    fn window_ids(&self) -> Vec<WindowId> {
-        let mut ids = Vec::with_capacity(self.windows.len());
-        window_ids(&self.window_tree, &mut ids);
-        ids
+        self.windows.number(id)
     }
 
     fn save_active_view(&mut self) {
-        let view = capture_view(&self.buffers[self.current].buffer);
-        if let Some(window) = self.windows.iter_mut().find(|w| w.id == self.active_window) {
-            window.buffer = self.current;
-            window.view = view;
-        }
-    }
-
-    /// Push a window's current buffer and view onto its previous-buffer list.
-    fn record_window_buffer(&mut self, id: WindowId) {
-        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
-            return;
-        };
-        let (buffer, view) = (self.windows[pos].buffer, self.windows[pos].view);
-        if buffer >= self.buffers.len() {
-            return;
-        }
-        let history = &mut self.windows[pos].prev_buffers;
-        history.retain(|entry| entry.buffer != buffer);
-        history.insert(0, WindowHistoryEntry { buffer, view });
-        history.truncate(WINDOW_HISTORY_DEPTH);
+        let current = self.current;
+        let view = capture_view(&self.buffers[current].buffer);
+        self.windows.save_active_view(current, view);
     }
 
     /// Show `idx` in a window, recording the buffer it was showing before.
@@ -728,17 +630,7 @@ impl App {
         if idx >= self.buffers.len() {
             return;
         }
-        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
-            return;
-        };
-        if self.windows[pos].buffer == idx {
-            self.windows[pos].view = view;
-            return;
-        }
-        self.record_window_buffer(id);
-        let window = &mut self.windows[pos];
-        window.buffer = idx;
-        window.view = view;
+        self.windows.set_window_buffer(id, idx, view);
     }
 
     fn note_buffer_visit(&mut self, idx: usize) {
@@ -773,47 +665,30 @@ impl App {
     }
 
     fn select_window(&mut self, id: WindowId) {
-        if id == self.active_window {
+        if id == self.active_window_id() {
             return;
         }
-        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+        let current = self.current;
+        let current_view = capture_view(&self.buffers[current].buffer);
+        let Some((buffer, view)) = self.windows.select(id, current, current_view) else {
             return;
         };
-        self.save_active_view();
-        let (buffer, view) = {
-            let window = &self.windows[pos];
-            (window.buffer, window.view)
-        };
-        if buffer != self.current {
-            self.previous = self.current;
+        if buffer != current {
+            self.previous = current;
         }
-        self.active_window = id;
         self.current = buffer;
         restore_view(&mut self.buffers[buffer].buffer, view);
         self.note_buffer_visit(buffer);
     }
 
     fn split_active_window(&mut self, axis: SplitAxis) {
-        let too_small = match axis {
-            SplitAxis::Below => self.viewport_rows < 3,
-            SplitAxis::Right => self.viewport_cols < 4,
-        };
-        if too_small {
-            self.message = Some("Window too small to split".to_string());
-            return;
-        }
-        self.save_active_view();
-        let old = self.active_window;
-        let new_id = self.next_window_id;
-        self.next_window_id += 1;
-        self.windows.push(Window {
-            id: new_id,
-            buffer: self.current,
-            view: capture_view(&self.buffers[self.current].buffer),
-            prev_buffers: Vec::new(),
-        });
-        if !split_leaf(&mut self.window_tree, old, axis, new_id) {
-            self.windows.pop();
+        let current = self.current;
+        let view = capture_view(&self.buffers[current].buffer);
+        if let Err(message) =
+            self.windows
+                .split(axis, self.viewport_cols, self.viewport_rows, current, view)
+        {
+            self.message = Some(message.to_string());
         }
     }
 
@@ -822,21 +697,9 @@ impl App {
             self.message = Some("Only one window".to_string());
             return;
         }
-        let old = self.active_window;
-        let before = self.window_ids();
-        let pos = before.iter().position(|id| *id == old).unwrap_or(0);
-        let tree = std::mem::replace(&mut self.window_tree, WindowTree::Leaf(old));
-        self.window_tree = remove_leaf(tree, old).unwrap_or(WindowTree::Leaf(old));
-        self.windows.retain(|w| w.id != old);
-        let after = self.window_ids();
-        let Some(new_id) = after.get(pos).copied().or_else(|| after.last().copied()) else {
+        let Some((buffer, view)) = self.windows.delete_active() else {
             return;
         };
-        let (buffer, view) = {
-            let window = self.windows.iter().find(|w| w.id == new_id).unwrap();
-            (window.buffer, window.view)
-        };
-        self.active_window = new_id;
         self.current = buffer;
         restore_view(&mut self.buffers[buffer].buffer, view);
         self.note_buffer_visit(buffer);
@@ -847,44 +710,25 @@ impl App {
             self.message = Some("Only one window".to_string());
             return;
         }
-        let active = self.active_window;
-        self.save_active_view();
-        self.windows.retain(|w| w.id == active);
-        self.window_tree = WindowTree::Leaf(active);
+        let current = self.current;
+        let view = capture_view(&self.buffers[current].buffer);
+        self.windows.delete_others(current, view);
     }
 
     fn other_window(&mut self) {
-        let ids = self.window_ids();
-        if ids.len() <= 1 {
+        if let Some(id) = self.windows.next_id() {
+            self.select_window(id);
+        } else {
             self.message = Some("Only one window".to_string());
-            return;
         }
-        let pos = ids
-            .iter()
-            .position(|id| *id == self.active_window)
-            .unwrap_or(0);
-        self.select_window(ids[(pos + 1) % ids.len()]);
     }
 
     fn next_window_id(&self) -> Option<WindowId> {
-        let ids = self.window_ids();
-        if ids.len() <= 1 {
-            return None;
-        }
-        let pos = ids
-            .iter()
-            .position(|id| *id == self.active_window)
-            .unwrap_or(0);
-        Some(ids[(pos + 1) % ids.len()])
+        self.windows.next_id()
     }
 
     fn focus_window_number(&mut self, number: u8) {
-        let index = if number == 0 {
-            9
-        } else {
-            usize::from(number.saturating_sub(1))
-        };
-        if let Some(id) = self.window_ids().get(index).copied() {
+        if let Some(id) = self.windows.focus_number(number) {
             self.select_window(id);
         } else {
             self.message = Some(format!("No window {number}"));
@@ -892,7 +736,7 @@ impl App {
     }
 
     fn focus_direction(&mut self, direction: WindowDirection) {
-        if let Some(id) = neighbor(self.active_window, &self.window_areas, direction) {
+        if let Some(id) = self.windows.focus_direction(direction) {
             self.select_window(id);
         } else {
             self.message = Some(format!(
@@ -1168,12 +1012,7 @@ impl App {
         if self.current == idx {
             return;
         }
-        if let Some(id) = self
-            .windows
-            .iter()
-            .find(|window| window.buffer == idx)
-            .map(|window| window.id)
-        {
+        if let Some(id) = self.windows.find_buffer_window(idx) {
             let width = self.window_width(id);
             self.buffers[idx].buffer.set_width(width);
             if follow {
@@ -1182,9 +1021,7 @@ impl App {
                 self.buffers[idx].buffer.beginning_of_buffer();
             }
             let view = capture_view(&self.buffers[idx].buffer);
-            if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
-                window.view = view;
-            }
+            self.windows.set_window_view(id, view);
             return;
         }
         self.display_buffer_in_other_window(idx, follow);
@@ -1195,12 +1032,7 @@ impl App {
         if idx >= self.buffers.len() || self.current == idx {
             return;
         }
-        if let Some(id) = self
-            .windows
-            .iter()
-            .find(|window| window.buffer == idx)
-            .map(|window| window.id)
-        {
+        if let Some(id) = self.windows.find_buffer_window(idx) {
             let width = self.window_width(id);
             self.buffers[idx].buffer.set_width(width);
             if follow {
@@ -1209,9 +1041,7 @@ impl App {
                 self.buffers[idx].buffer.beginning_of_buffer();
             }
             let view = capture_view(&self.buffers[idx].buffer);
-            if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
-                window.view = view;
-            }
+            self.windows.set_window_view(id, view);
             return;
         }
         let axis = if self.windows.len() == 1 {
@@ -3064,15 +2894,12 @@ impl App {
         use crossterm::event::{MouseButton, MouseEventKind};
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.divider_drag = divider_drag_at(&self.dividers, mouse.column, mouse.row);
+                self.windows.start_drag_at(mouse.column, mouse.row);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(drag) = self.divider_drag.clone() else {
-                    return;
-                };
-                drag.resize(&mut self.window_tree, mouse.column, mouse.row);
+                self.windows.drag_to(mouse.column, mouse.row);
             }
-            MouseEventKind::Up(MouseButton::Left) => self.divider_drag = None,
+            MouseEventKind::Up(MouseButton::Left) => self.windows.end_drag(),
             _ => {}
         }
     }
@@ -3140,7 +2967,7 @@ impl App {
             && (self.prefix != Prefix::None || self.numeric_arg.is_some());
         // Any keystroke cancels an overdue-but-unshown prefix hint or overlay.
         emacs::prefix::clear(&mut self.prefix_echo);
-        self.show_window_numbers = false;
+        self.set_show_window_numbers(false);
         let foreground_shell = self
             .shell_job
             .as_ref()
@@ -3296,7 +3123,7 @@ impl App {
     /// echoed only if the user pauses.
     fn start_prefix(&mut self, prefix: Prefix, hint: &str) {
         self.prefix = prefix;
-        self.show_window_numbers = false;
+        self.set_show_window_numbers(false);
         self.message = None;
         let delay = if prefix == Prefix::MetaG {
             Duration::from_millis(self.config.ui.window_number_delay_ms)
@@ -3322,7 +3149,7 @@ impl App {
         emacs::prefix::clear(&mut self.prefix_echo);
         self.message = Some(hint.to_string());
         if self.prefix == Prefix::MetaG {
-            self.show_window_numbers = true;
+            self.set_show_window_numbers(true);
         }
     }
 
@@ -3480,11 +3307,7 @@ impl App {
         self.buffers[idx].buffer.set_read_only(true);
         self.buffers[idx].buffer.end_of_buffer();
         let view = capture_view(&self.buffers[idx].buffer);
-        for window in &mut self.windows {
-            if window.buffer == idx {
-                window.view = view;
-            }
-        }
+        self.windows.set_buffer_view(idx, view);
     }
 
     /// `C-h e`: show the echo-area message log without selecting it.
@@ -3598,18 +3421,11 @@ impl App {
         if self.current == idx {
             return;
         }
-        if let Some(id) = self
-            .windows
-            .iter()
-            .find(|window| window.buffer == idx)
-            .map(|window| window.id)
-        {
+        if let Some(id) = self.windows.find_buffer_window(idx) {
             let width = self.window_width(id);
             self.resize_buffer_menu(idx, width);
             let view = capture_view(&self.buffers[idx].buffer);
-            if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
-                window.view = view;
-            }
+            self.windows.set_window_view(id, view);
             return;
         }
         let axis = if self.windows.len() == 1 {
@@ -3639,10 +3455,8 @@ impl App {
     }
 
     fn window_width(&self, id: WindowId) -> usize {
-        self.window_areas
-            .iter()
-            .find(|(window, _)| *window == id)
-            .map(|(_, area)| usize::from(area.width))
+        self.windows
+            .area_width(id)
             .unwrap_or(self.viewport_cols)
             .max(1)
     }
@@ -3847,7 +3661,7 @@ impl App {
         if self.windows.len() > 1 {
             self.delete_other_windows();
         }
-        let first = self.active_window;
+        let first = self.active_window_id();
         self.switch_to(target);
         for name in marked {
             if name == self.buffers[self.current].name {
@@ -6446,20 +6260,20 @@ mod tests {
     #[test]
     fn c_x_2_and_3_split_the_active_window() {
         let mut app = App::new(Config::default());
-        let active = app.active_window;
+        let active = app.active_window_id();
         let current = app.current;
         assert_eq!(app.windows.len(), 1);
 
         ctrl_x(&mut app, '2');
         assert_eq!(app.windows.len(), 2);
-        assert_eq!(app.active_window, active);
+        assert_eq!(app.active_window_id(), active);
         assert_eq!(app.current, current);
         assert!(app.windows.iter().all(|w| w.buffer == current));
 
         ctrl_x(&mut app, '3');
         assert_eq!(app.windows.len(), 3);
-        assert_eq!(app.active_window, active);
-        let ids = app.window_ids();
+        assert_eq!(app.active_window_id(), active);
+        let ids = app.windows.ids();
         assert_eq!(ids.len(), 3);
         assert_eq!(ids[0], active);
         assert!(app.windows.iter().all(|w| w.buffer == current));
@@ -6474,9 +6288,10 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
 
-        let first = app.window_ids()[0];
+        let first = app.windows.ids()[0];
         let width = |app: &App, id| {
-            app.window_areas
+            app.windows
+                .areas()
                 .iter()
                 .find(|(window, _)| *window == id)
                 .unwrap()
@@ -6485,7 +6300,8 @@ mod tests {
         };
         let before = width(&app, first);
         let divider = app
-            .dividers
+            .windows
+            .dividers()
             .iter()
             .find(|d| d.axis == SplitAxis::Right)
             .cloned()
@@ -6513,7 +6329,8 @@ mod tests {
 
         // Dragging past the left edge clamps the first pane to one column.
         let divider = app
-            .dividers
+            .windows
+            .dividers()
             .iter()
             .find(|d| d.axis == SplitAxis::Right)
             .cloned()
@@ -6549,9 +6366,10 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
 
-        let first = app.window_ids()[0];
+        let first = app.windows.ids()[0];
         let height = |app: &App, id| {
-            app.window_areas
+            app.windows
+                .areas()
                 .iter()
                 .find(|(window, _)| *window == id)
                 .unwrap()
@@ -6560,7 +6378,8 @@ mod tests {
         };
         let before = height(&app, first);
         let divider = app
-            .dividers
+            .windows
+            .dividers()
             .iter()
             .find(|d| d.axis == SplitAxis::Below)
             .cloned()
@@ -6589,7 +6408,8 @@ mod tests {
 
         // Dragging to the top clamps the upper pane to one content row.
         let divider = app
-            .dividers
+            .windows
+            .dividers()
             .iter()
             .find(|d| d.axis == SplitAxis::Below)
             .cloned()
@@ -6624,13 +6444,13 @@ mod tests {
         ctrl_x(&mut app, '3');
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        let before: Vec<(WindowId, Rect)> = app.window_areas.clone();
+        let before = app.windows.areas().to_vec();
 
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
         mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 20, 10);
         mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 20, 10);
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        assert_eq!(app.window_areas, before);
+        assert_eq!(app.windows.areas(), before);
     }
 
     #[test]
@@ -6638,22 +6458,25 @@ mod tests {
         let mut app = App::new(Config::default());
         ctrl_x(&mut app, '2');
         ctrl_x(&mut app, '3');
-        let before = app.window_ids();
+        let before = app.windows.ids();
         assert_eq!(before.len(), 3);
 
         ctrl_x(&mut app, '0');
         assert_eq!(app.windows.len(), 2);
-        assert_eq!(app.active_window, before[1]);
-        assert_eq!(app.window_ids(), vec![before[1], before[2]]);
-        assert_eq!(app.current, app.window(app.active_window).unwrap().buffer);
+        assert_eq!(app.active_window_id(), before[1]);
+        assert_eq!(app.windows.ids(), vec![before[1], before[2]]);
+        assert_eq!(
+            app.current,
+            app.window(app.active_window_id()).unwrap().buffer
+        );
 
-        let active = app.active_window;
+        let active = app.active_window_id();
         let current = app.current;
         ctrl_x(&mut app, '1');
         assert_eq!(app.windows.len(), 1);
-        assert_eq!(app.active_window, active);
+        assert_eq!(app.active_window_id(), active);
         assert_eq!(app.current, current);
-        assert_eq!(app.window_ids(), vec![active]);
+        assert_eq!(app.windows.ids(), vec![active]);
 
         app.message = None;
         ctrl_x(&mut app, '0');
@@ -6670,7 +6493,7 @@ mod tests {
             .position(|b| b.kind == Kind::Scratch)
             .unwrap();
         app.switch_to(scratch);
-        let first = app.active_window;
+        let first = app.active_window_id();
 
         ctrl_x(&mut app, '2');
         ctrl(&mut app, 'n');
@@ -6678,7 +6501,7 @@ mod tests {
         assert_eq!(first_point.row, 1);
 
         ctrl_x(&mut app, 'o');
-        assert_ne!(app.active_window, first);
+        assert_ne!(app.active_window_id(), first);
         assert_eq!(app.current().buffer.point(), Pos::new(0, 0));
 
         ctrl(&mut app, 'n');
@@ -6687,7 +6510,7 @@ mod tests {
         assert_eq!(second_point.row, 2);
 
         ctrl_x(&mut app, 'o');
-        assert_eq!(app.active_window, first);
+        assert_eq!(app.active_window_id(), first);
         assert_eq!(app.current().buffer.point(), first_point);
         ctrl_x(&mut app, 'o');
         assert_eq!(app.current().buffer.point(), second_point);
@@ -6703,27 +6526,27 @@ mod tests {
         ctrl_x(&mut app, '3');
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
 
-        let ids = app.window_ids();
+        let ids = app.windows.ids();
         let left = ids[0];
         let right = ids[1];
         let bottom = ids[2];
-        assert_eq!(app.active_window, left);
+        assert_eq!(app.active_window_id(), left);
 
         alt(&mut app, 'g');
         alt(&mut app, 'f');
-        assert_eq!(app.active_window, right);
+        assert_eq!(app.active_window_id(), right);
 
         alt(&mut app, 'g');
         alt(&mut app, 'b');
-        assert_eq!(app.active_window, left);
+        assert_eq!(app.active_window_id(), left);
 
         alt(&mut app, 'g');
         alt(&mut app, 'n');
-        assert_eq!(app.active_window, bottom);
+        assert_eq!(app.active_window_id(), bottom);
 
         alt(&mut app, 'g');
         alt(&mut app, 'p');
-        assert_eq!(app.active_window, left);
+        assert_eq!(app.active_window_id(), left);
     }
 
     #[test]
@@ -6731,29 +6554,29 @@ mod tests {
         let mut app = App::new(Config::default());
         ctrl_x(&mut app, '2');
         ctrl_x(&mut app, '3');
-        let ids = app.window_ids();
+        let ids = app.windows.ids();
         assert_eq!(app.window_number(ids[0]), Some(1));
         assert_eq!(app.window_number(ids[1]), Some(2));
         assert_eq!(app.window_number(ids[2]), Some(3));
 
         alt(&mut app, 'g');
         press(&mut app, '2');
-        assert_eq!(app.active_window, ids[1]);
+        assert_eq!(app.active_window_id(), ids[1]);
 
         alt(&mut app, 'g');
         press(&mut app, '0');
-        assert_eq!(app.active_window, ids[1]);
+        assert_eq!(app.active_window_id(), ids[1]);
         assert_eq!(app.message.as_deref(), Some("No window 0"));
 
         ctrl_x(&mut app, '0');
-        let after = app.window_ids();
+        let after = app.windows.ids();
         assert_eq!(after, vec![ids[0], ids[2]]);
         assert_eq!(app.window_number(after[0]), Some(1));
         assert_eq!(app.window_number(after[1]), Some(2));
 
         alt(&mut app, 'g');
         press(&mut app, '1');
-        assert_eq!(app.active_window, after[0]);
+        assert_eq!(app.active_window_id(), after[0]);
     }
 
     #[test]
@@ -6802,7 +6625,7 @@ mod tests {
         let dir = temp_dir("other-buffer");
         let mut app = App::new(Config::default());
         app.open_dired(dir.clone());
-        let dired = app.active_window;
+        let dired = app.active_window_id();
         let dired_buffer = app.current;
 
         ctrl_x(&mut app, '4');
@@ -6823,10 +6646,10 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(app.windows.len(), 2);
-        assert_ne!(app.active_window, dired);
+        assert_ne!(app.active_window_id(), dired);
         assert_eq!(app.current().kind, Kind::Scratch);
         assert_eq!(app.window(dired).unwrap().buffer, dired_buffer);
-        let other = app.window(app.active_window).unwrap();
+        let other = app.window(app.active_window_id()).unwrap();
         assert_eq!(other.buffer, app.current);
 
         std::fs::remove_dir_all(&dir).ok();
@@ -6868,7 +6691,7 @@ mod tests {
         let mut app = App::new(Config::default());
         app.open_dired(dir.clone());
         ctrl_x(&mut app, '2');
-        let first = app.active_window;
+        let first = app.active_window_id();
         let other = app.next_window_id().unwrap();
         let dired = app.current;
 
@@ -6881,7 +6704,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(app.windows.len(), 2);
-        assert_eq!(app.active_window, other);
+        assert_eq!(app.active_window_id(), other);
         assert_eq!(app.current().kind, Kind::Scratch);
         assert_eq!(app.window(first).unwrap().buffer, dired);
 
@@ -6894,7 +6717,7 @@ mod tests {
         std::fs::write(dir.join("x"), b"x").unwrap();
         let mut app = App::new(Config::default());
         app.prepare_active_view(100, 20);
-        let first = app.active_window;
+        let first = app.active_window_id();
         let first_buffer = app.current;
 
         ctrl_x(&mut app, '4');
@@ -6920,7 +6743,7 @@ mod tests {
 
         assert_eq!(app.windows.len(), 2);
         assert_eq!(only_split_axis(&app), SplitAxis::Right);
-        assert_ne!(app.active_window, first);
+        assert_ne!(app.active_window_id(), first);
         assert_eq!(app.current().kind, Kind::Dired);
         assert_eq!(app.current().name, dir.display().to_string());
         assert_eq!(app.window(first).unwrap().buffer, first_buffer);
@@ -6935,7 +6758,7 @@ mod tests {
         std::fs::write(&file, b"hello\n").unwrap();
         let mut app = App::new(Config::default());
         app.prepare_active_view(100, 20);
-        let first = app.active_window;
+        let first = app.active_window_id();
         let first_buffer = app.current;
 
         ctrl_x(&mut app, '4');
@@ -6957,7 +6780,7 @@ mod tests {
 
         assert_eq!(app.windows.len(), 2);
         assert_eq!(only_split_axis(&app), SplitAxis::Right);
-        assert_ne!(app.active_window, first);
+        assert_ne!(app.active_window_id(), first);
         assert_eq!(app.current().kind, Kind::File);
         assert_eq!(app.current().name, file.display().to_string());
         assert_eq!(app.window(first).unwrap().buffer, first_buffer);
@@ -7037,7 +6860,10 @@ mod tests {
             .windows
             .iter()
             .any(|w| app.buffers[w.buffer].name == dir.display().to_string()));
-        assert_eq!(app.current, app.window(app.active_window).unwrap().buffer);
+        assert_eq!(
+            app.current,
+            app.window(app.active_window_id()).unwrap().buffer
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -7064,7 +6890,10 @@ mod tests {
         assert_eq!(app.current, dired);
         assert_eq!(app.current().kind, Kind::Dired);
         assert!(app.windows.iter().all(|w| w.buffer < app.buffers.len()));
-        assert_eq!(app.current, app.window(app.active_window).unwrap().buffer);
+        assert_eq!(
+            app.current,
+            app.window(app.active_window_id()).unwrap().buffer
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -7078,11 +6907,11 @@ mod tests {
         app.prepare_active_view(100, 20);
         app.open_dired(dir.clone());
         let dired_name = app.current().name.clone();
-        let dired_window = app.active_window;
+        let dired_window = app.active_window_id();
 
         // Window B: Dired -> *scratch*.
         switch_to_scratch_in_other_window(&mut app);
-        let scratch_window = app.active_window;
+        let scratch_window = app.active_window_id();
         assert_eq!(app.current().kind, Kind::Scratch);
 
         // Window A: Dired -> the file.
@@ -7107,7 +6936,10 @@ mod tests {
             app.buffers[app.window(scratch_window).unwrap().buffer].kind,
             Kind::Scratch
         );
-        assert_eq!(app.current, app.window(app.active_window).unwrap().buffer);
+        assert_eq!(
+            app.current,
+            app.window(app.active_window_id()).unwrap().buffer
+        );
         assert_eq!(app.current().kind, Kind::Scratch);
 
         std::fs::remove_dir_all(&dir).ok();
@@ -8480,14 +8312,14 @@ mod tests {
         app.prepare_active_view(100, 20);
         app.open_dired(dir.clone());
         let origin = app.current;
-        let active = app.active_window;
+        let active = app.active_window_id();
         let before = app.buffers.len();
 
         ctrl_x_ctrl(&mut app, 'b');
 
         assert_eq!(app.buffers.len(), before + 1);
         assert_eq!(app.current, origin);
-        assert_eq!(app.active_window, active);
+        assert_eq!(app.active_window_id(), active);
         assert_eq!(app.windows.len(), 2);
         let menu_idx = app.find_buffer("*Buffer List*").unwrap();
         assert_eq!(app.buffers[menu_idx].kind, Kind::BufferMenu);
@@ -8531,7 +8363,8 @@ mod tests {
         let menu = app.find_buffer("*Buffer List*").unwrap();
         terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
         let width = app
-            .window_areas
+            .windows
+            .areas()
             .iter()
             .find(|(id, _)| {
                 app.windows
@@ -8576,7 +8409,8 @@ mod tests {
         ctrl_x_ctrl(&mut app, 'b');
         let menu = app.find_buffer("*Buffer List*").unwrap();
         let width = app
-            .window_areas
+            .windows
+            .areas()
             .iter()
             .find(|(id, _)| {
                 app.windows

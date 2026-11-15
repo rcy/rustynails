@@ -12,6 +12,93 @@ use crate::text::snippet;
 /// `indicate-copied-region`.
 pub const COPY_FLASH: Duration = Duration::from_millis(220);
 
+/// Kill-ring state owned by a program and shared by buffer and prompt commands.
+#[derive(Debug)]
+pub struct KillState {
+    pub ring: KillRing,
+    pub last_yank: Option<(Pos, Pos)>,
+    pub clipboard: bool,
+}
+
+impl KillState {
+    pub fn new(clipboard: bool) -> Self {
+        KillState {
+            ring: KillRing::new(),
+            last_yank: None,
+            clipboard,
+        }
+    }
+
+    pub fn push(&mut self, text: &str, append: bool) {
+        self.ring.push(text, append);
+    }
+
+    pub fn kill_new(&mut self, text: &str, append: bool) {
+        kill_new(&mut self.ring, self.clipboard, text, append);
+    }
+
+    pub fn context<'a>(
+        &'a mut self,
+        buffer: &'a mut Buffer,
+        last_command: &'a mut LastCommand,
+        height: usize,
+        now: Instant,
+    ) -> KillContext<'a> {
+        KillContext {
+            buffer,
+            ring: &mut self.ring,
+            last_yank: &mut self.last_yank,
+            last_command,
+            clipboard: self.clipboard,
+            height,
+            now,
+        }
+    }
+
+    pub fn copy_region(
+        &mut self,
+        buffer: &mut Buffer,
+        last_command: &mut LastCommand,
+        prev: LastCommand,
+        height: usize,
+        now: Instant,
+    ) -> KillOutcome {
+        copy_region(&mut self.context(buffer, last_command, height, now), prev)
+    }
+
+    pub fn kill_region(
+        &mut self,
+        buffer: &mut Buffer,
+        last_command: &mut LastCommand,
+        prev: LastCommand,
+        height: usize,
+        now: Instant,
+    ) -> KillOutcome {
+        kill_region(&mut self.context(buffer, last_command, height, now), prev)
+    }
+
+    pub fn yank(
+        &mut self,
+        buffer: &mut Buffer,
+        last_command: &mut LastCommand,
+        height: usize,
+        now: Instant,
+    ) -> KillOutcome {
+        yank(&mut self.context(buffer, last_command, height, now))
+    }
+
+    pub fn yank_pop(
+        &mut self,
+        buffer: &mut Buffer,
+        last_command: &mut LastCommand,
+        prev: LastCommand,
+        height: usize,
+        now: Instant,
+    ) -> KillOutcome {
+        yank_pop(&mut self.context(buffer, last_command, height, now), prev)
+    }
+}
+
 /// The state a kill command operates on.
 pub struct KillContext<'a> {
     pub buffer: &'a mut Buffer,
@@ -169,6 +256,37 @@ mod tests {
             height: 10,
             now: Instant::now(),
         }
+    }
+
+    #[test]
+    fn kill_state_owns_the_ring_and_last_yank() {
+        let mut state = KillState::new(false);
+        let mut buffer = Buffer::read_only_from(vec![Line::plain("abcdef")]);
+        buffer.set_read_only(false);
+        let mut last_command = LastCommand::Other;
+        buffer.set_point(Pos::new(0, 1));
+        buffer.set_mark();
+        buffer.set_point(Pos::new(0, 4));
+        assert!(matches!(
+            state.kill_region(
+                &mut buffer,
+                &mut last_command,
+                LastCommand::Other,
+                10,
+                Instant::now()
+            ),
+            KillOutcome::Handled
+        ));
+        assert_eq!(state.ring.current().as_deref(), Some("bcd"));
+        assert_eq!(last_command, LastCommand::Kill);
+
+        assert!(matches!(
+            state.yank(&mut buffer, &mut last_command, 10, Instant::now()),
+            KillOutcome::Handled
+        ));
+        assert_eq!(buffer.line_text(0), "abcdef");
+        assert_eq!(last_command, LastCommand::Yank);
+        assert!(state.last_yank.is_some());
     }
 
     #[test]

@@ -22,8 +22,7 @@ use crate::history;
 use emacs::arg::ArgState;
 use emacs::input::History;
 use emacs::keymap::{self, Action};
-use emacs::kill::KillOutcome;
-use emacs::killring::KillRing;
+use emacs::kill::{KillOutcome, KillState};
 use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
@@ -545,7 +544,7 @@ pub struct App {
     pub message: Option<String>,
     /// Candidates from `dabbrev-completion`, shown until the next keystroke.
     pub completions: Option<Vec<String>>,
-    pub kill_ring: KillRing,
+    pub kills: KillState,
     /// Height (in rows) of the buffer view, from the last draw.
     pub viewport_rows: usize,
     /// Width (in columns) of the active window, from the last draw.
@@ -569,8 +568,6 @@ pub struct App {
     rapid_key: bool,
     pub scrollback: usize,
     pub fill_column: usize,
-    /// Whether kills/copies are written to the system clipboard (OSC 52).
-    pub clipboard: bool,
     pub theme: Theme,
     /// Colors used to draw the point, independent of the text under it.
     pub cursor_style: Style,
@@ -598,8 +595,6 @@ pub struct App {
     last_command: LastCommand,
     /// Last position used by `C-l`, for cycling middle/top/bottom.
     recenter_pos: Option<RecenterPos>,
-    /// (start, end) positions of the text inserted by the last `yank`.
-    last_yank: Option<(Pos, Pos)>,
     /// Pending `M-w` indication: (position to restore, deadline).
     copy_flash: Option<(Pos, Instant)>,
     /// Row of the first line inserted by the most recent `push_line`.
@@ -629,7 +624,7 @@ impl App {
             search: Search::default(),
             message: None,
             completions: None,
-            kill_ring: KillRing::new(),
+            kills: KillState::new(clipboard),
             viewport_rows: 20,
             viewport_cols: 80,
             viewport: None,
@@ -643,7 +638,6 @@ impl App {
             rapid_key: false,
             scrollback,
             fill_column,
-            clipboard,
             theme,
             cursor_style,
             should_quit: false,
@@ -660,7 +654,6 @@ impl App {
             quoted: false,
             last_command: LastCommand::Other,
             recenter_pos: None,
-            last_yank: None,
             copy_flash: None,
             last_push_row: 0,
             history_dir,
@@ -2263,7 +2256,7 @@ impl App {
     }
 
     fn prompt_yank(&mut self) {
-        let Some(text) = self.kill_ring.yank() else {
+        let Some(text) = self.kills.ring.yank() else {
             return;
         };
         if let Some(edit) = self.prompt.as_mut() {
@@ -2276,7 +2269,7 @@ impl App {
         if prev != LastCommand::Yank {
             return;
         }
-        let Some(text) = self.kill_ring.yank_pop() else {
+        let Some(text) = self.kills.ring.yank_pop() else {
             return;
         };
         if let Some(edit) = self.prompt.as_mut() {
@@ -2906,7 +2899,7 @@ impl App {
     /// Add text to the kill ring and mirror the result to the system
     /// clipboard (OSC 52).
     fn kill_new(&mut self, text: &str, append: bool) {
-        emacs::kill::kill_new(&mut self.kill_ring, self.clipboard, text, append);
+        self.kills.kill_new(text, append);
     }
 
     /// `C-x C-x`: swap point and mark.
@@ -2916,22 +2909,16 @@ impl App {
         }
     }
 
-    fn kill_context(&mut self) -> emacs::kill::KillContext<'_> {
-        let i = self.current;
-        emacs::kill::KillContext {
-            buffer: &mut self.buffers[i].buffer,
-            ring: &mut self.kill_ring,
-            last_yank: &mut self.last_yank,
-            last_command: &mut self.last_command,
-            clipboard: self.clipboard,
-            height: self.viewport_rows,
-            now: Instant::now(),
-        }
-    }
-
     /// `M-w`: save the region to the kill ring (no deletion).
     fn copy_region(&mut self, prev: LastCommand) {
-        let outcome = emacs::kill::copy_region(&mut self.kill_context(), prev);
+        let i = self.current;
+        let outcome = self.kills.copy_region(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            prev,
+            self.viewport_rows,
+            Instant::now(),
+        );
         match outcome {
             KillOutcome::Copied { flash } => self.copy_flash = flash,
             KillOutcome::Message(message) => self.message = Some(message),
@@ -2941,7 +2928,14 @@ impl App {
 
     /// `C-w`: kill the region (delete and save to the kill ring).
     fn kill_region(&mut self, prev: LastCommand) {
-        let outcome = emacs::kill::kill_region(&mut self.kill_context(), prev);
+        let i = self.current;
+        let outcome = self.kills.kill_region(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            prev,
+            self.viewport_rows,
+            Instant::now(),
+        );
         if let KillOutcome::Message(message) = outcome {
             self.message = Some(message);
         }
@@ -2949,7 +2943,13 @@ impl App {
 
     /// `C-y`: insert the most recent kill.
     fn yank(&mut self) {
-        let outcome = emacs::kill::yank(&mut self.kill_context());
+        let i = self.current;
+        let outcome = self.kills.yank(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            self.viewport_rows,
+            Instant::now(),
+        );
         if let KillOutcome::Message(message) = outcome {
             self.message = Some(message);
         }
@@ -2957,7 +2957,14 @@ impl App {
 
     /// `M-y`: replace the just-yanked text with the previous kill.
     fn yank_pop(&mut self, prev: LastCommand) {
-        let outcome = emacs::kill::yank_pop(&mut self.kill_context(), prev);
+        let i = self.current;
+        let outcome = self.kills.yank_pop(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            prev,
+            self.viewport_rows,
+            Instant::now(),
+        );
         if let KillOutcome::Message(message) = outcome {
             self.message = Some(message);
         }
@@ -3945,7 +3952,7 @@ impl App {
                 return;
             }
             self.prompt_insert_str(&filtered);
-            self.kill_ring.push(&filtered, false);
+            self.kills.ring.push(&filtered, false);
             return;
         }
         let i = self.current;
@@ -3959,7 +3966,7 @@ impl App {
         };
         self.buffers[i].buffer.insert_str(&inserted);
         // Make pasted text available to C-y / M-y.
-        self.kill_ring.push(&inserted, false);
+        self.kills.ring.push(&inserted, false);
     }
 }
 
@@ -4961,8 +4968,8 @@ mod tests {
         let mut app = app_without_servers();
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
         app.switch_to(ch);
-        app.kill_ring.push("one", false);
-        app.kill_ring.push("two", false);
+        app.kills.ring.push("one", false);
+        app.kills.ring.push("two", false);
         app.perform(Action::Yank);
         assert_eq!(app.current().buffer.input(), "two");
         app.perform(Action::YankPop);
@@ -5114,7 +5121,7 @@ mod tests {
             press(&mut app, KeyCode::Left, KeyModifiers::NONE);
         }
         press(&mut app, KeyCode::Char('w'), KeyModifiers::ALT);
-        assert_eq!(app.kill_ring.current().as_deref(), Some("world"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("world"));
         assert_eq!(app.current().buffer.input(), "hello world");
     }
 
@@ -5725,7 +5732,7 @@ mod tests {
         app.switch_to(ch);
         app.handle_paste("hello\nworld".to_string());
         assert_eq!(app.current().buffer.input(), "hello world");
-        assert_eq!(app.kill_ring.current().as_deref(), Some("hello world"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("hello world"));
     }
 
     #[test]
@@ -7185,7 +7192,7 @@ mod tests {
         assert_eq!(prompt_cursor(&app), 3);
         press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
         assert_eq!(prompt_input(&app), "one");
-        assert_eq!(app.kill_ring.current().as_deref(), Some(" two"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some(" two"));
         press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(prompt_input(&app), "one two");
         // M-b moves back to the start of "two".
@@ -7205,7 +7212,7 @@ mod tests {
         // M-d kills the word at point.
         press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
         assert_eq!(prompt_input(&app), " two");
-        assert_eq!(app.kill_ring.current().as_deref(), Some("one"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("one"));
     }
 
     #[test]

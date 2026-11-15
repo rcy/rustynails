@@ -25,8 +25,7 @@ use crate::ui;
 use emacs::arg::ArgState;
 use emacs::input::History;
 use emacs::keymap::{self, Action};
-use emacs::kill::KillOutcome;
-use emacs::killring::KillRing;
+use emacs::kill::{KillOutcome, KillState};
 use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
@@ -593,7 +592,7 @@ pub struct App {
     message_log: MessageLog,
     /// The most recent message copied into `message_log`.
     last_logged_message: Option<String>,
-    pub kill_ring: KillRing,
+    pub kills: KillState,
     /// Height (in rows) of the buffer view, from the last draw.
     pub viewport_rows: usize,
     /// Width (in columns) of the buffer view, from the last draw.
@@ -621,10 +620,7 @@ pub struct App {
     numeric_arg: Option<ArgState>,
     quoted: bool,
     last_command: LastCommand,
-    last_yank: Option<(Pos, Pos)>,
     dabbrev: Option<Dabbrev>,
-    /// Whether kills/copies are written to the system clipboard (OSC 52).
-    clipboard: bool,
     /// While set, key events are treated as part of an in-progress paste (a
     /// Windows paste delivered as individual keys; see `handle_term_event`).
     pasting_until: Option<Instant>,
@@ -653,6 +649,7 @@ impl App {
         let theme = Theme::for_background(config.ui.background);
         let human_sizes = config.ui.human_sizes;
         let scroll_margin = config.ui.scroll_margin;
+        let clipboard = config.ui.clipboard;
         let cursor_style = Style::fg(Color::parse(&config.ui.cursor_fg).unwrap_or(Color::Black))
             .bg(Color::parse(&config.ui.cursor_bg).unwrap_or(Color::Yellow));
         let mut app = App {
@@ -672,7 +669,7 @@ impl App {
             message_cursor: None,
             message_log: MessageLog::default(),
             last_logged_message: None,
-            kill_ring: KillRing::new(),
+            kills: KillState::new(clipboard),
             viewport_rows: 20,
             viewport_cols: 80,
             should_quit: false,
@@ -687,9 +684,7 @@ impl App {
             numeric_arg: None,
             quoted: false,
             last_command: LastCommand::Other,
-            last_yank: None,
             dabbrev: None,
-            clipboard: true,
             pasting_until: None,
             human_sizes,
             scroll_margin,
@@ -2241,7 +2236,7 @@ impl App {
     }
 
     fn wdired_yank(&mut self) -> bool {
-        let Some(text) = self.kill_ring.current() else {
+        let Some(text) = self.kills.ring.current() else {
             self.message = Some("Kill ring is empty".to_string());
             return true;
         };
@@ -4586,7 +4581,7 @@ impl App {
     }
 
     fn prompt_yank(&mut self) {
-        let Some(text) = self.kill_ring.yank() else {
+        let Some(text) = self.kills.ring.yank() else {
             return;
         };
         if let Some(edit) = self.prompt.as_mut() {
@@ -4599,7 +4594,7 @@ impl App {
         if prev != LastCommand::Yank {
             return;
         }
-        let Some(text) = self.kill_ring.yank_pop() else {
+        let Some(text) = self.kills.ring.yank_pop() else {
             return;
         };
         if let Some(edit) = self.prompt.as_mut() {
@@ -5274,7 +5269,7 @@ impl App {
     // ---- kill ring ---------------------------------------------------------
 
     fn kill_new(&mut self, text: &str, append: bool) {
-        emacs::kill::kill_new(&mut self.kill_ring, self.clipboard, text, append);
+        self.kills.kill_new(text, append);
     }
 
     /// `C-x C-x`: swap point and mark.
@@ -5284,22 +5279,16 @@ impl App {
         }
     }
 
-    fn kill_context(&mut self) -> emacs::kill::KillContext<'_> {
-        let i = self.current;
-        emacs::kill::KillContext {
-            buffer: &mut self.buffers[i].buffer,
-            ring: &mut self.kill_ring,
-            last_yank: &mut self.last_yank,
-            last_command: &mut self.last_command,
-            clipboard: self.clipboard,
-            height: self.viewport_rows,
-            now: Instant::now(),
-        }
-    }
-
     /// `M-w`: save the region to the kill ring (no deletion).
     fn copy_region(&mut self, prev: LastCommand) {
-        let outcome = emacs::kill::copy_region(&mut self.kill_context(), prev);
+        let i = self.current;
+        let outcome = self.kills.copy_region(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            prev,
+            self.viewport_rows,
+            Instant::now(),
+        );
         match outcome {
             KillOutcome::Copied { flash } => self.copy_flash = flash,
             KillOutcome::Message(message) => self.message = Some(message),
@@ -5308,21 +5297,41 @@ impl App {
     }
 
     fn kill_region(&mut self, prev: LastCommand) {
-        let outcome = emacs::kill::kill_region(&mut self.kill_context(), prev);
+        let i = self.current;
+        let outcome = self.kills.kill_region(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            prev,
+            self.viewport_rows,
+            Instant::now(),
+        );
         if let KillOutcome::Message(message) = outcome {
             self.message = Some(message);
         }
     }
 
     fn yank(&mut self) {
-        let outcome = emacs::kill::yank(&mut self.kill_context());
+        let i = self.current;
+        let outcome = self.kills.yank(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            self.viewport_rows,
+            Instant::now(),
+        );
         if let KillOutcome::Message(message) = outcome {
             self.message = Some(message);
         }
     }
 
     fn yank_pop(&mut self, prev: LastCommand) {
-        let outcome = emacs::kill::yank_pop(&mut self.kill_context(), prev);
+        let i = self.current;
+        let outcome = self.kills.yank_pop(
+            &mut self.buffers[i].buffer,
+            &mut self.last_command,
+            prev,
+            self.viewport_rows,
+            Instant::now(),
+        );
         if let KillOutcome::Message(message) = outcome {
             self.message = Some(message);
         }
@@ -5369,13 +5378,13 @@ impl App {
         if self.prompt.is_some() {
             let filtered: String = text.chars().filter(|c| *c != '\r').collect();
             self.prompt_insert_str(&filtered);
-            self.kill_ring.push(&filtered, false);
+            self.kills.ring.push(&filtered, false);
             return;
         }
         if self.wdired_active() {
             let filtered: String = text.chars().filter(|c| *c != '\r').collect();
             self.wdired_insert_text(&filtered);
-            self.kill_ring.push(&text, false);
+            self.kills.ring.push(&text, false);
             return;
         }
         if !self.current().buffer.editable() {
@@ -5384,7 +5393,7 @@ impl App {
         }
         let i = self.current;
         self.buffers[i].buffer.insert_str(&text);
-        self.kill_ring.push(&text, false);
+        self.kills.ring.push(&text, false);
     }
 }
 
@@ -7814,14 +7823,14 @@ mod tests {
         press(&mut app, 'm'); // mark a.txt
         press(&mut app, 'm'); // mark b.txt
         press(&mut app, 'w');
-        assert_eq!(app.kill_ring.current().as_deref(), Some("a.txt b.txt"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("a.txt b.txt"));
         // The copied names are echoed, like Emacs.
         assert_eq!(app.message.as_deref(), Some("a.txt b.txt"));
 
         // With nothing marked, the file at point is copied.
         press(&mut app, 'U'); // unmark all; point is still on b.txt
         press(&mut app, 'w');
-        assert_eq!(app.kill_ring.current().as_deref(), Some("b.txt"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("b.txt"));
         assert_eq!(app.message.as_deref(), Some("b.txt"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -8859,7 +8868,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         press(&mut app, 'w');
         let expected = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
-        assert_eq!(app.kill_ring.current().as_deref(), Some(expected.as_str()));
+        assert_eq!(app.kills.ring.current().as_deref(), Some(expected.as_str()));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -9491,7 +9500,7 @@ mod tests {
         app.prompt = find_prompt("hello world".to_string(), 11, false, false, None);
         app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
         assert_eq!(prompt_text(&app), ("hello ".to_string(), 6));
-        assert_eq!(app.kill_ring.current().as_deref(), Some("world"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("world"));
 
         start_find_prompt(&mut app, "hello world");
         alt(&mut app, 'd');
@@ -9629,7 +9638,7 @@ mod tests {
             ctrl(&mut app, 'b');
         }
         alt(&mut app, 'w');
-        assert_eq!(app.kill_ring.current().as_deref(), Some("world"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("world"));
         assert_eq!(prompt_text(&app), ("hello world".to_string(), 6));
 
         ctrl(&mut app, 'w');
@@ -9651,8 +9660,8 @@ mod tests {
     #[test]
     fn prompt_yank_pop_and_quoted_insert() {
         let mut app = App::new(Config::default());
-        app.kill_ring.push("one", false);
-        app.kill_ring.push("two", false);
+        app.kills.ring.push("one", false);
+        app.kills.ring.push("two", false);
         start_find_prompt(&mut app, "x");
         ctrl(&mut app, 'y');
         assert_eq!(prompt_text(&app).0, "twox");
@@ -9683,7 +9692,7 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
-        assert_eq!(app.kill_ring.current().as_deref(), Some("world"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("world"));
         assert_eq!(app.current().buffer.line(0).text(), "hello world");
         // Point flashes at the far end of the region (the mark).
         assert_eq!(app.current().buffer.point(), Pos::new(0, 11));
@@ -9813,7 +9822,7 @@ mod tests {
         ));
         app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
 
-        let copied = app.kill_ring.current().unwrap();
+        let copied = app.kills.ring.current().unwrap();
         assert!(copied.contains("a.txt"));
         assert!(copied.contains("b.txt"));
 
@@ -10036,7 +10045,7 @@ mod tests {
         assert!(app.current().buffer.line_text(row).contains("aha.txt"));
         assert_eq!(app.current().buffer.point(), Pos::new(row, start + 1));
         assert!(app.current().buffer.region().is_none());
-        assert_eq!(app.kill_ring.current().as_deref(), Some("lp"));
+        assert_eq!(app.kills.ring.current().as_deref(), Some("lp"));
 
         std::fs::remove_dir_all(&dir).ok();
     }

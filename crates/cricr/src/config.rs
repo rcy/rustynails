@@ -8,7 +8,7 @@ use serde::Deserialize;
 use cricr_irc::client::{ClientCert, ClientConfig};
 use cricr_irc::sasl::{SaslCredentials, SaslMechanism};
 
-use crate::theme::Background;
+use emacs::theme::Background;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]

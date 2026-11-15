@@ -5,7 +5,6 @@ mod app;
 mod buffer;
 mod config;
 mod history;
-mod theme;
 mod ui;
 
 use std::io::stdout;

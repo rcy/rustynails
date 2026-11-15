@@ -1,9 +1,13 @@
 //! Face colors, with light/dark-background variants.
 //!
-//! `dired-*` faces mirror Emacs' Dired, and [`SyntaxFaces`] mirrors the
-//! `font-lock-*` / markdown-mode faces used for syntax highlighting. The
-//! colours are Emacs' defaults (from `font-lock.el`, `faces.el`, and
-//! markdown-mode.el), resolved to hex via `colors_list.txt`.
+//! The faces come from two Emacs-inspired sets that share one theme:
+//!
+//! * rcirc faces (`rcirc.el`), used by the IRC client: nicks, servers, the
+//!   prompt, and message markup.
+//! * Dired and font-lock faces (`dired.el`, `font-lock.el`, `faces.el`, and
+//!   markdown-mode.el), used by the directory editor and syntax highlighting.
+//!
+//! The colours are Emacs' defaults resolved to hex via `colors_list.txt`.
 
 use serde::Deserialize;
 
@@ -47,6 +51,24 @@ pub enum Background {
 /// The set of faces used for rendering.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
+    // ---- rcirc faces -------------------------------------------------------
+    pub my_nick: Style,
+    pub other_nick: Style,
+    pub bright_nick: Style,
+    pub dim_nick: Style,
+    pub server: Style,
+    pub server_prefix: Style,
+    pub timestamp: Style,
+    pub prompt: Style,
+    pub nick_in_message: Style,
+    pub url: Style,
+    pub keyword: Style,
+    /// `font-lock-warning-face`, used for `!!! ` error/disconnect lines.
+    pub warning: Style,
+    pub track_nick: Style,
+    pub track_keyword: Style,
+
+    // ---- Dired faces -------------------------------------------------------
     /// Regular files (the terminal default).
     pub file: Style,
     /// `dired-directory`: directory names.
@@ -68,6 +90,8 @@ pub struct Theme {
     /// Background of the hex viewer's highlighted byte (ASCII and hex halves),
     /// matching Emacs's `highlight` face.
     pub hex_highlight: Color,
+
+    // ---- shared search faces ----------------------------------------------
     /// `lazy-highlight`: other matches during isearch.
     pub lazy_highlight: Style,
     /// `isearch`: the current match.
@@ -80,6 +104,22 @@ impl Theme {
     pub fn for_background(background: Background) -> Theme {
         match background {
             Background::Dark => Theme {
+                my_nick: Style::rgb(0x87, 0xce, 0xfa),     // LightSkyBlue
+                other_nick: Style::rgb(0xee, 0xdd, 0x82),  // LightGoldenrod
+                bright_nick: Style::rgb(0x7f, 0xff, 0xd4), // Aquamarine
+                dim_nick: Style::default(),
+                server: Style::rgb(0xff, 0x7f, 0x24), // chocolate1
+                server_prefix: Style::rgb(0xff, 0x7f, 0x24),
+                timestamp: Style::default(),
+                prompt: Style::rgb(0x00, 0xff, 0xff),           // cyan1
+                nick_in_message: Style::rgb(0x00, 0xff, 0xff), // Cyan1
+                url: Style::default().bold(),
+                keyword: Style::default().reverse(),
+                // font-lock-warning-face (dark bg): Red1, bold.
+                warning: Style::rgb(0xff, 0x00, 0x00).bold(),
+                track_nick: Style::default().reverse(),
+                track_keyword: Style::default().bold(),
+
                 file: Style::default(),
                 dir: Style::rgb(0x87, 0xce, 0xfa).bold(), // LightSkyBlue
                 symlink: Style::rgb(0x7f, 0xff, 0xd4).bold(), // Aquamarine
@@ -89,6 +129,7 @@ impl Theme {
                 flagged: Style::rgb(0xff, 0xc0, 0xcb).bold(), // Pink (error)
                 header: Style::rgb(0x98, 0xfb, 0x98),     // PaleGreen (font-lock-type-face)
                 hex_highlight: Color::Rgb(0x55, 0x6b, 0x2f), // DarkOliveGreen
+
                 // isearch.el: (:background "paleturquoise4" :distant-foreground "white")
                 lazy_highlight: Style::fg(Color::White).bg(Color::Rgb(0x66, 0x8b, 0x8b)),
                 // isearch.el: (:background "palevioletred2" :foreground "brown4")
@@ -96,6 +137,21 @@ impl Theme {
                 syntax: dark_syntax(),
             },
             Background::Light => Theme {
+                my_nick: Style::rgb(0x00, 0x00, 0xff),     // Blue1
+                other_nick: Style::rgb(0xb8, 0x86, 0x0b),  // DarkGoldenrod
+                bright_nick: Style::rgb(0x5f, 0x9e, 0xa0), // CadetBlue
+                dim_nick: Style::default(),
+                server: Style::rgb(0xb2, 0x22, 0x22), // Firebrick
+                server_prefix: Style::rgb(0xb2, 0x22, 0x22),
+                timestamp: Style::default(),
+                prompt: Style::rgb(0x00, 0x00, 0x8b), // dark blue
+                nick_in_message: Style::rgb(0xa0, 0x20, 0xf0), // Purple
+                url: Style::default().bold(),
+                keyword: Style::default().reverse(),
+                warning: Style::rgb(0x8b, 0x00, 0x00).bold(), // dark red
+                track_nick: Style::default().reverse(),
+                track_keyword: Style::default().bold(),
+
                 file: Style::default(),
                 dir: Style::rgb(0x00, 0x00, 0xff).bold(), // Blue1
                 symlink: Style::rgb(0x00, 0x8b, 0x8b).bold(), // DarkCyan
@@ -105,6 +161,7 @@ impl Theme {
                 flagged: Style::rgb(0xff, 0x00, 0x00).bold(), // Red1 (error)
                 header: Style::rgb(0x22, 0x8b, 0x22),     // ForestGreen (font-lock-type-face)
                 hex_highlight: Color::Rgb(0xb4, 0xee, 0xb4), // DarkSeaGreen2
+
                 // isearch.el: (:background "paleturquoise" :distant-foreground "black")
                 lazy_highlight: Style::fg(Color::Black).bg(Color::Rgb(0xaf, 0xee, 0xee)),
                 // isearch.el: (:background "magenta3" :foreground "lightskyblue1")
@@ -120,7 +177,7 @@ fn dark_syntax() -> SyntaxFaces {
     SyntaxFaces {
         comment: Style::rgb(0xff, 0x7f, 0x24),          // chocolate1
         string: Style::rgb(0xff, 0xa0, 0x7a),           // LightSalmon
-        keyword: Style::rgb(0x00, 0xff, 0xff),          // Cyan1
+        keyword: Style::rgb(0x00, 0xff, 0xff),           // Cyan1
         builtin: Style::rgb(0xb0, 0xc4, 0xde),          // LightSteelBlue
         function: Style::rgb(0x87, 0xce, 0xfa),         // LightSkyBlue
         variable: Style::rgb(0xee, 0xdd, 0x82),         // LightGoldenrod
@@ -150,6 +207,27 @@ fn light_syntax() -> SyntaxFaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dark_uses_light_variants() {
+        let theme = Theme::for_background(Background::Dark);
+        assert_eq!(theme.my_nick, Style::rgb(0x87, 0xce, 0xfa));
+        assert_eq!(theme.other_nick, Style::rgb(0xee, 0xdd, 0x82));
+        assert!(theme.url.bold);
+        assert!(theme.track_nick.reverse);
+        assert_eq!(theme.lazy_highlight.bg, Color::Rgb(0x66, 0x8b, 0x8b));
+        assert_eq!(theme.isearch.bg, Color::Rgb(0xee, 0x79, 0x9f));
+        assert_eq!(theme.isearch.color, Color::Rgb(0x8b, 0x23, 0x23));
+    }
+
+    #[test]
+    fn light_uses_dark_variants() {
+        let theme = Theme::for_background(Background::Light);
+        assert_eq!(theme.my_nick, Style::rgb(0x00, 0x00, 0xff));
+        assert_eq!(theme.server, Style::rgb(0xb2, 0x22, 0x22));
+        assert_eq!(theme.lazy_highlight.bg, Color::Rgb(0xaf, 0xee, 0xee));
+        assert_eq!(theme.isearch.bg, Color::Rgb(0xcd, 0x00, 0xcd));
+    }
 
     #[test]
     fn dark_and_light_differ() {

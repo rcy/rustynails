@@ -27,7 +27,7 @@ use emacs::killring::KillRing;
 use emacs::search::{Search, SearchDirection};
 use crate::shell;
 use crate::syntax;
-use crate::theme::Theme;
+use emacs::theme::Theme;
 use crate::ui;
 
 /// What kind of content a buffer holds.

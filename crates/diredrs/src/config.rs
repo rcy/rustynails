@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::shell::ShellProgram;
-use crate::theme::Background;
+use emacs::theme::Background;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]

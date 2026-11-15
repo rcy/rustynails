@@ -1,7 +1,7 @@
 //! Extension-based syntax highlighting, matching Emacs' defaults.
 //!
 //! Faces and colours come from Emacs (`font-lock.el`, `faces.el`,
-//! markdown-mode.el); see [`SyntaxFaces`](crate::theme::SyntaxFaces). TOML
+//! markdown-mode.el); see [`SyntaxFaces`](emacs::theme::SyntaxFaces). TOML
 //! mirrors `conf-toml-mode`; Markdown mirrors the common `markdown-mode`
 //! constructs (headers, fenced code, emphasis, code, links, lists,
 //! blockquotes, rules, HTML comments). It is a close approximation, not a
@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::buffer::{Line, Span, Style};
-use crate::theme::SyntaxFaces;
+use emacs::theme::SyntaxFaces;
 
 /// A highlightable language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,7 +719,7 @@ mod markdown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{Background, Theme};
+    use emacs::theme::{Background, Theme};
 
     fn faces() -> SyntaxFaces {
         Theme::for_background(Background::Dark).syntax

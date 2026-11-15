@@ -26,7 +26,7 @@ use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::killring::KillRing;
 use emacs::search::{Search, SearchDirection};
-use crate::theme::Theme;
+use emacs::theme::Theme;
 
 /// What kind of conversation a buffer represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -4,7 +4,7 @@
 //! `C R M Buffer Size Mode File` columns.
 
 use crate::buffer::{Line, Span};
-use crate::theme::Theme;
+use emacs::theme::Theme;
 
 const NAME_MIN_WIDTH: usize = 19;
 const SIZE_WIDTH: usize = 7;
@@ -124,7 +124,7 @@ fn truncate(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::Background;
+    use emacs::theme::Background;
 
     fn entry(name: &str, mark: MenuMark) -> BufferMenuEntry {
         BufferMenuEntry {

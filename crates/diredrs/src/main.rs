@@ -13,7 +13,6 @@ mod message_log;
 mod paste;
 mod shell;
 mod syntax;
-mod theme;
 mod ui;
 
 use std::io::stdout;

@@ -13,7 +13,7 @@ use chrono::{DateTime, Local};
 
 use crate::buffer::{Line, Span, Style};
 use crate::disk;
-use crate::theme::Theme;
+use emacs::theme::Theme;
 
 /// Rows occupied by the directory header line.
 pub const HEADER_LINES: usize = 1;
@@ -552,7 +552,7 @@ mod tests {
         assert_eq!(d.entries[1].name, "sub");
         assert!(d.entries[1].is_dir);
 
-        let theme = Theme::for_background(crate::theme::Background::Dark);
+        let theme = Theme::for_background(emacs::theme::Background::Dark);
         let lines = d.render(&theme);
         assert_eq!(lines.len(), HEADER_LINES + 3);
         // Header carries the directory; `..` and the file lines follow
@@ -651,7 +651,7 @@ mod tests {
         let dir = temp_dir("freespace");
         fs::write(dir.join("f"), b"x").unwrap();
         let d = Dired::read(&dir, true, true).unwrap();
-        let theme = Theme::for_background(crate::theme::Background::Dark);
+        let theme = Theme::for_background(emacs::theme::Background::Dark);
         let lines = d.render(&theme);
         // Header plus `..` and one file line, no `total` line.
         assert_eq!(lines.len(), HEADER_LINES + 2);
@@ -690,7 +690,7 @@ mod tests {
     fn human_sizes_in_listing() {
         let dir = temp_dir("humansize");
         fs::write(dir.join("big.bin"), vec![0u8; 2048]).unwrap();
-        let theme = Theme::for_background(crate::theme::Background::Dark);
+        let theme = Theme::for_background(emacs::theme::Background::Dark);
 
         let human = Dired::read(&dir, true, true).unwrap();
         assert!(human.human_sizes);

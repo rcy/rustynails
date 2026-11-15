@@ -3,8 +3,11 @@
 //! Programs keep their own layout and widgets; these helpers translate the
 //! editor's UI-independent [`Style`] and [`Line`] types into ratatui cells.
 
+use ratatui::layout::Rect;
 use ratatui::style::{Color as RColor, Modifier, Style as RStyle};
-use ratatui::text::{Line as RLine, Span as RSpan};
+use ratatui::text::{Line as RLine, Span as RSpan, Text};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
 
 use crate::buffer::{Color, Line, Pos, Style};
 use crate::search::{Search, SearchDirection};
@@ -184,6 +187,76 @@ pub fn rstyle(style: Style) -> RStyle {
         out = out.add_modifier(Modifier::REVERSED);
     }
     out
+}
+
+/// Everything the shared minibuffer renderer needs.
+pub struct MinibufferView<'a> {
+    /// The active prompt as `(prompt line, cursor column, candidates, selected
+    /// index)`.
+    pub prompt: Option<(String, usize, Vec<String>, usize)>,
+    /// `dabbrev-completion` candidates shown until the next key.
+    pub completions: Option<&'a [String]>,
+    pub search: &'a Search,
+    pub message: Option<&'a str>,
+    /// Where to draw point in a non-prompt message.
+    pub message_cursor: Option<usize>,
+    pub cursor_style: Style,
+    /// Whether to draw the cursor inside the prompt input.
+    pub show_prompt_cursor: bool,
+}
+
+/// Draw the minibuffer: the active prompt, the isearch query, or an echo-area
+/// message.
+pub fn draw_minibuffer(frame: &mut Frame, area: Rect, view: MinibufferView<'_>) {
+    if let Some((prompt, cursor, candidates, selected)) = view.prompt {
+        let mut lines: Vec<RLine> = Vec::with_capacity(candidates.len() + 1);
+        let mut cells: Vec<(char, Style)> = prompt.chars().map(|c| (c, Style::default())).collect();
+        if view.show_prompt_cursor {
+            place_cursor(&mut cells, cursor, view.cursor_style);
+        }
+        lines.push(to_rline(&cells));
+        for (i, candidate) in candidates.iter().enumerate() {
+            let style = if i == selected {
+                RStyle::default().add_modifier(Modifier::REVERSED)
+            } else {
+                RStyle::default()
+            };
+            lines.push(RLine::from(RSpan::styled(format!("  {candidate}"), style)));
+        }
+        frame.render_widget(Paragraph::new(Text::from(lines)), area);
+        return;
+    }
+
+    if let Some(candidates) = view.completions {
+        let lines: Vec<RLine> = candidates
+            .iter()
+            .take(5)
+            .map(|candidate| RLine::from(RSpan::raw(format!("  {candidate}"))))
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(lines)), area);
+        return;
+    }
+
+    if view.search.active {
+        let prefix = match view.search.direction {
+            SearchDirection::Forward => "I-search",
+            SearchDirection::Backward => "I-search backward",
+        };
+        let suffix = if view.search.failed { " [failing]" } else { "" };
+        let text = format!("{prefix}: {}{suffix}", view.search.query);
+        frame.render_widget(Paragraph::new(text), area);
+        return;
+    }
+
+    if let Some(cursor) = view.message_cursor {
+        let text = view.message.unwrap_or_default();
+        let mut cells: Vec<(char, Style)> = text.chars().map(|c| (c, Style::default())).collect();
+        place_cursor(&mut cells, cursor, view.cursor_style);
+        frame.render_widget(Paragraph::new(to_rline(&cells)), area);
+        return;
+    }
+
+    frame.render_widget(Paragraph::new(view.message.unwrap_or_default()), area);
 }
 
 pub fn rcolor(color: Color) -> RColor {

@@ -7,8 +7,6 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Prompt, Viewport};
-use crate::buffer::Style;
-use emacs::search::SearchDirection;
 use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
@@ -22,7 +20,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
 
     let viewport = draw_buffer(frame, app, rows[0]);
     draw_mode_line(frame, app, rows[1]);
-    draw_minibuffer(frame, app, rows[2]);
+    draw_minibuffer(
+        frame,
+        rows[2],
+        MinibufferView {
+            prompt: app.prompt_view(),
+            completions: app.completions.as_deref(),
+            search: &app.search,
+            message: app.message.as_deref(),
+            message_cursor: None,
+            cursor_style: app.cursor_style,
+            show_prompt_cursor: app.has_focus(),
+        },
+    );
     viewport
 }
 
@@ -197,55 +207,11 @@ fn draw_mode_line(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(RLine::from(spans)).style(base), area);
 }
 
-fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
-    if let Some((prompt, cursor, candidates, selected)) = app.prompt_view() {
-        let mut lines: Vec<RLine> = Vec::with_capacity(candidates.len() + 1);
-        // Show the cursor at the edit position within the prompt input.
-        let mut cells: Vec<(char, Style)> = prompt.chars().map(|c| (c, Style::default())).collect();
-        if app.has_focus() {
-            place_cursor(&mut cells, cursor, app.cursor_style);
-        }
-        lines.push(to_rline(&cells));
-        for (i, candidate) in candidates.iter().enumerate() {
-            let style = if i == selected {
-                RStyle::default().add_modifier(Modifier::REVERSED)
-            } else {
-                RStyle::default()
-            };
-            lines.push(RLine::from(RSpan::styled(format!("  {candidate}"), style)));
-        }
-        frame.render_widget(Paragraph::new(Text::from(lines)), area);
-        return;
-    }
-
-    if let Some(candidates) = &app.completions {
-        let lines: Vec<RLine> = candidates
-            .iter()
-            .take(5)
-            .map(|candidate| RLine::from(RSpan::raw(format!("  {candidate}"))))
-            .collect();
-        frame.render_widget(Paragraph::new(Text::from(lines)), area);
-        return;
-    }
-
-    let text = if app.search.active {
-        let prefix = match app.search.direction {
-            SearchDirection::Forward => "I-search",
-            SearchDirection::Backward => "I-search backward",
-        };
-        let suffix = if app.search.failed { " [failing]" } else { "" };
-        format!("{prefix}: {}{suffix}", app.search.query)
-    } else {
-        app.message.clone().unwrap_or_default()
-    };
-    frame.render_widget(Paragraph::new(text), area);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::{Color, Pos};
-    use emacs::search::Search;
+    use crate::buffer::{Color, Pos, Style};
+    use emacs::search::{Search, SearchDirection};
 
     #[test]
     fn wraps_cells_without_losing_characters() {

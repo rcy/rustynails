@@ -8,7 +8,6 @@ use ratatui::Frame;
 
 use crate::app::{App, Divider, Prompt, SplitAxis, WindowId, WindowTree, WindowView};
 use crate::buffer::Style;
-use emacs::search::SearchDirection;
 use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -77,7 +76,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.show_window_numbers() {
         draw_window_numbers(frame, app, &panes);
     }
-    draw_minibuffer(frame, app, rows[1]);
+    draw_minibuffer(
+        frame,
+        rows[1],
+        MinibufferView {
+            prompt: app.prompt_view(),
+            completions: None,
+            search: &app.search,
+            message: app.message.as_deref(),
+            message_cursor: app.message_cursor(),
+            cursor_style: app.cursor_style,
+            show_prompt_cursor: true,
+        },
+    );
 }
 
 fn collect_panes(
@@ -300,50 +311,11 @@ fn draw_mode_line(
     frame.render_widget(Paragraph::new(RLine::from(text)).style(base), area);
 }
 
-fn draw_minibuffer(frame: &mut Frame, app: &App, area: Rect) {
-    if let Some((prompt, cursor, candidates, selected)) = app.prompt_view() {
-        let mut lines: Vec<RLine> = Vec::with_capacity(candidates.len() + 1);
-        let mut cells: Vec<(char, Style)> = prompt.chars().map(|c| (c, Style::default())).collect();
-        place_cursor(&mut cells, cursor, app.cursor_style);
-        lines.push(to_rline(&cells));
-        for (i, candidate) in candidates.iter().enumerate() {
-            let style = if i == selected {
-                RStyle::default().add_modifier(Modifier::REVERSED)
-            } else {
-                RStyle::default()
-            };
-            lines.push(RLine::from(RSpan::styled(format!("  {candidate}"), style)));
-        }
-        frame.render_widget(Paragraph::new(Text::from(lines)), area);
-        return;
-    }
-
-    let text = if app.search.active {
-        let prefix = match app.search.direction {
-            SearchDirection::Forward => "I-search",
-            SearchDirection::Backward => "I-search backward",
-        };
-        let suffix = if app.search.failed { " [failing]" } else { "" };
-        format!("{prefix}: {}{suffix}", app.search.query)
-    } else {
-        if let Some(cursor) = app.message_cursor() {
-            let text = app.message.clone().unwrap_or_default();
-            let mut cells: Vec<(char, Style)> =
-                text.chars().map(|c| (c, Style::default())).collect();
-            place_cursor(&mut cells, cursor, app.cursor_style);
-            frame.render_widget(Paragraph::new(to_rline(&cells)), area);
-            return;
-        }
-        app.message.clone().unwrap_or_default()
-    };
-    frame.render_widget(Paragraph::new(text), area);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::buffer::{Color, Line, Pos};
-    use emacs::search::Search;
+    use emacs::search::{Search, SearchDirection};
 
     #[test]
     fn control_chars_render_as_spaces() {

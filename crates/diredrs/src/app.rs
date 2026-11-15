@@ -31,6 +31,13 @@ use emacs::killring::KillRing;
 use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
+use emacs::window::{
+    buffer_char_size, capture_view, divider_contains, interval_gap, remove_leaf, resize_split,
+    restore_view, split_leaf, window_ids,
+};
+pub use emacs::window::{
+    Divider, SplitAxis, Window, WindowHistoryEntry, WindowId, WindowTree, WindowView,
+};
 
 /// What kind of content a buffer holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,43 +86,6 @@ struct DiredEdit {
     names: Vec<String>,
 }
 
-/// A window's saved view of its buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowView {
-    pub point: Pos,
-    pub scroll: usize,
-    pub scroll_sub: usize,
-    pub width: usize,
-}
-
-/// A stable identifier for a window.
-pub type WindowId = u64;
-
-/// A buffer previously shown in a window, with the view it had there.
-#[derive(Debug, Clone, Copy)]
-struct WindowHistoryEntry {
-    buffer: usize,
-    view: WindowView,
-}
-
-/// One window: a buffer plus its saved view and previous-buffer history.
-#[derive(Debug, Clone)]
-pub struct Window {
-    pub id: WindowId,
-    pub buffer: usize,
-    pub view: WindowView,
-    prev_buffers: Vec<WindowHistoryEntry>,
-}
-
-/// How a window is divided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitAxis {
-    /// Top and bottom.
-    Below,
-    /// Left and right.
-    Right,
-}
-
 /// A direction for `M-g M-f/b/p/n` window movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowDirection {
@@ -123,28 +93,6 @@ enum WindowDirection {
     Right,
     Up,
     Down,
-}
-
-/// The binary tree describing the window layout.
-#[derive(Debug, Clone)]
-pub enum WindowTree {
-    Leaf(WindowId),
-    Split {
-        axis: SplitAxis,
-        first_weight: u16,
-        second_weight: u16,
-        first: Box<WindowTree>,
-        second: Box<WindowTree>,
-    },
-}
-
-/// A split boundary that can be dragged with the mouse.
-#[derive(Debug, Clone)]
-pub(crate) struct Divider {
-    pub axis: SplitAxis,
-    pub rect: Rect,
-    pub container: Rect,
-    pub(crate) path: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -6061,16 +6009,6 @@ fn destination_inside_source(src: &std::path::Path, to: &std::path::Path) -> boo
     normalize(to).starts_with(normalize(src))
 }
 
-/// Delete each path (recursively for directories), returning a summary. A
-/// symlink is removed as a link, never followed.
-fn interval_gap(start: u32, end: u32, other_start: u32, other_end: u32) -> u32 {
-    if end <= other_start {
-        other_start - end
-    } else {
-        start.saturating_sub(other_end)
-    }
-}
-
 /// The index a buffer has after `removed` is deleted from the buffer vector.
 /// `None` means the index referred to the removed buffer.
 fn index_after_removing(index: usize, removed: usize) -> Option<usize> {
@@ -6079,40 +6017,6 @@ fn index_after_removing(index: usize, removed: usize) -> Option<usize> {
         std::cmp::Ordering::Equal => None,
         std::cmp::Ordering::Greater => Some(index - 1),
     }
-}
-
-fn capture_view(buffer: &Buffer) -> WindowView {
-    WindowView {
-        point: buffer.point(),
-        scroll: buffer.scroll(),
-        scroll_sub: buffer.scroll_sub(),
-        width: buffer.width(),
-    }
-}
-
-fn restore_view(buffer: &mut Buffer, view: WindowView) {
-    buffer.set_width(view.width);
-    buffer.set_point(view.point);
-    buffer.set_view_top(view.scroll, view.scroll_sub);
-}
-
-/// Emacs's `buffer-size`: text characters plus the newline between lines.
-fn buffer_char_size(buffer: &Buffer) -> usize {
-    let text: usize = (0..buffer.len())
-        .map(|row| buffer.line(row).char_len())
-        .sum();
-    text + buffer.len().saturating_sub(1)
-}
-
-fn divider_contains(rect: Rect, column: u16, row: u16) -> bool {
-    let column = u32::from(column);
-    let row = u32::from(row);
-    let left = u32::from(rect.x);
-    let top = u32::from(rect.y);
-    column >= left
-        && column < left + u32::from(rect.width)
-        && row >= top
-        && row < top + u32::from(rect.height)
 }
 
 fn wdired_validate_name(name: &str) -> std::result::Result<(), String> {
@@ -6237,94 +6141,6 @@ fn wdired_final_name(
                 .flatten()
         })
         .unwrap_or_else(|| old_name.to_string())
-}
-
-fn window_ids(tree: &WindowTree, out: &mut Vec<WindowId>) {
-    match tree {
-        WindowTree::Leaf(id) => out.push(*id),
-        WindowTree::Split { first, second, .. } => {
-            window_ids(first, out);
-            window_ids(second, out);
-        }
-    }
-}
-
-fn split_leaf(tree: &mut WindowTree, target: WindowId, axis: SplitAxis, new_id: WindowId) -> bool {
-    match tree {
-        WindowTree::Leaf(id) if *id == target => {
-            *tree = WindowTree::Split {
-                axis,
-                first_weight: 1,
-                second_weight: 1,
-                first: Box::new(WindowTree::Leaf(*id)),
-                second: Box::new(WindowTree::Leaf(new_id)),
-            };
-            true
-        }
-        WindowTree::Leaf(_) => false,
-        WindowTree::Split { first, second, .. } => {
-            split_leaf(first, target, axis, new_id) || split_leaf(second, target, axis, new_id)
-        }
-    }
-}
-
-fn resize_split(
-    tree: &mut WindowTree,
-    path: &[usize],
-    first_weight: u16,
-    second_weight: u16,
-) -> bool {
-    let WindowTree::Split {
-        first_weight: current_first,
-        second_weight: current_second,
-        first,
-        second,
-        ..
-    } = tree
-    else {
-        return false;
-    };
-    match path.first() {
-        None => {
-            *current_first = first_weight;
-            *current_second = second_weight;
-            true
-        }
-        Some(0) => resize_split(first, &path[1..], first_weight, second_weight),
-        Some(1) => resize_split(second, &path[1..], first_weight, second_weight),
-        Some(_) => false,
-    }
-}
-
-/// Remove `target`, collapsing its parent. `None` means the whole tree was the
-/// removed leaf.
-fn remove_leaf(tree: WindowTree, target: WindowId) -> Option<WindowTree> {
-    match tree {
-        WindowTree::Leaf(id) if id == target => None,
-        WindowTree::Leaf(_) => Some(tree),
-        WindowTree::Split {
-            axis,
-            first_weight,
-            second_weight,
-            first,
-            second,
-        } => {
-            let first = remove_leaf(*first, target);
-            let second = remove_leaf(*second, target);
-            match (first, second) {
-                (None, None) => None,
-                (Some(first), None) => Some(first),
-                (None, Some(second)) => Some(second),
-                (Some(first), Some(second)) => Some(WindowTree::Split {
-                    axis,
-                    first_weight,
-                    second_weight,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-            }
-        }
-    }
 }
 
 fn directory_has_entries(path: &Path) -> bool {

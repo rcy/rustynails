@@ -155,6 +155,8 @@ fill_column = 80      # word-wrap messages at this column (0 = off)
 clipboard = true      # mirror kills/copies to the system clipboard (OSC 52)
 title_badge = true    # show buffers with activity in the terminal title (OSC 2)
 background = "dark"   # or "light"
+mouse = true          # capture mouse events for URL clicks and divider dragging
+window_number_delay_ms = 250  # M-g overlay delay in milliseconds
 cursor_fg = "black"   # cursor text color (name or #rrggbb)
 cursor_bg = "yellow"  # cursor background color
 
@@ -329,6 +331,10 @@ mod tests {
         assert!(cfg.ui.clipboard);
         assert!(cfg.ui.title_badge);
         assert!(TEMPLATE.contains("title_badge"));
+        assert!(cfg.ui.mouse);
+        assert_eq!(cfg.ui.window_number_delay_ms, 250);
+        assert!(TEMPLATE.contains("mouse"));
+        assert!(TEMPLATE.contains("window_number_delay_ms"));
         assert_eq!(cfg.ui.background, Background::Dark);
         assert_eq!(cfg.ui.cursor_fg, "black");
         assert_eq!(cfg.ui.cursor_bg, "yellow");
@@ -341,6 +347,14 @@ mod tests {
             toml::from_str("[ui]\ncursor_fg = \"#ffffff\"\ncursor_bg = \"blue\"\n").unwrap();
         assert_eq!(cfg.ui.cursor_fg, "#ffffff");
         assert_eq!(cfg.ui.cursor_bg, "blue");
+    }
+
+    #[test]
+    fn mouse_and_window_overlay_are_configurable() {
+        let cfg: Config =
+            toml::from_str("[ui]\nmouse = false\nwindow_number_delay_ms = 600\n").unwrap();
+        assert!(!cfg.ui.mouse);
+        assert_eq!(cfg.ui.window_number_delay_ms, 600);
     }
 
     #[test]

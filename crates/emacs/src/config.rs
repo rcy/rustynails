@@ -43,9 +43,9 @@ pub struct UiConfig {
     /// `diredrs`: lines kept above and below point before the view scrolls
     /// (Emacs' `scroll-margin`).
     pub scroll_margin: usize,
-    /// `diredrs`: delay in milliseconds before `M-g` shows window numbers.
+    /// Delay in milliseconds before `M-g` shows window numbers.
     pub window_number_delay_ms: u64,
-    /// `diredrs`: capture mouse events, including divider dragging.
+    /// Capture mouse events, including URL clicks and divider dragging.
     pub mouse: bool,
 }
 

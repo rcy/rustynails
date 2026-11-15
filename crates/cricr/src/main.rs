@@ -35,7 +35,7 @@ fn main() -> Result<()> {
 
 async fn run(cfg: config::Config) -> Result<()> {
     let options = TerminalOptions {
-        mouse: true,
+        mouse: cfg.ui.mouse,
         focus: true,
     };
     let mut terminal = terminal::init(options)?;

@@ -76,6 +76,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
         }
     }
     app.set_dividers(dividers);
+    if app.show_window_numbers() {
+        draw_window_numbers(frame, app.cursor_style, &panes, |id| app.window_number(id));
+    }
     draw_minibuffer(
         frame,
         rows[1],

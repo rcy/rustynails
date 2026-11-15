@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Local, TimeZone};
-use crossterm::event::{Event as TermEvent, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{Event as TermEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::Backend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -28,7 +28,8 @@ use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
 use emacs::window::{
-    capture_view, remove_leaf, restore_view, split_leaf, Divider, SplitAxis, Window,
+    capture_view, display_number, divider_drag_at, neighbor, remove_leaf, restore_view,
+    sensible_split_axis, split_leaf, Divider, DividerDrag, SplitAxis, Window, WindowDirection,
     WindowHistoryEntry, WindowId, WindowTree, WindowView,
 };
 
@@ -74,6 +75,8 @@ enum Prefix {
     CtrlC,
     CtrlCF,
     Help,
+    /// `M-g` (window movement and numbering).
+    MetaG,
 }
 
 /// Where `C-l` (`recenter-top-bottom`) put point's line last.
@@ -365,6 +368,9 @@ pub struct App {
     next_window_id: WindowId,
     window_areas: Vec<(WindowId, Rect)>,
     dividers: Vec<Divider>,
+    divider_drag: Option<DividerDrag>,
+    /// Whether the idle `M-g` number overlay is showing.
+    show_window_numbers: bool,
     /// The active buffer index last painted, so a switch forces a full repaint.
     drawn_buffer: Option<usize>,
     /// Last mouse position, used to underline the URL under the pointer.
@@ -451,6 +457,8 @@ impl App {
             next_window_id: 1,
             window_areas: Vec::new(),
             dividers: Vec::new(),
+            divider_drag: None,
+            show_window_numbers: false,
             drawn_buffer: None,
             mouse: None,
             focused: true,
@@ -942,7 +950,11 @@ impl App {
 
     pub(crate) fn window_number(&self, id: WindowId) -> Option<u8> {
         let index = self.window_ids().iter().position(|window| *window == id)?;
-        (index < 9).then_some(index as u8 + 1)
+        display_number(index)
+    }
+
+    pub(crate) fn show_window_numbers(&self) -> bool {
+        self.show_window_numbers
     }
 
     pub(crate) fn prepare_active_view(&mut self, width: usize, height: usize) {
@@ -1111,14 +1123,38 @@ impl App {
         Some(ids[(pos + 1) % ids.len()])
     }
 
+    fn focus_window_number(&mut self, number: u8) {
+        let index = if number == 0 {
+            9
+        } else {
+            usize::from(number.saturating_sub(1))
+        };
+        if let Some(id) = self.window_ids().get(index).copied() {
+            self.select_window(id);
+        } else {
+            self.message = Some(format!("No window {number}"));
+        }
+    }
+
+    fn focus_direction(&mut self, direction: WindowDirection) {
+        if let Some(id) = neighbor(self.active_window, &self.window_areas, direction) {
+            self.select_window(id);
+        } else {
+            self.message = Some(format!(
+                "No window {}",
+                match direction {
+                    WindowDirection::Left => "to the left",
+                    WindowDirection::Right => "to the right",
+                    WindowDirection::Up => "above",
+                    WindowDirection::Down => "below",
+                }
+            ));
+        }
+    }
+
     fn switch_buffer_in_other_window(&mut self, idx: usize) {
         if self.windows.len() == 1 {
-            let axis = if self.viewport_cols >= self.viewport_rows {
-                SplitAxis::Right
-            } else {
-                SplitAxis::Below
-            };
-            self.split_active_window(axis);
+            self.split_active_window(sensible_split_axis(self.viewport_cols, self.viewport_rows));
         }
         if let Some(other) = self.next_window_id() {
             self.select_window(other);
@@ -1518,8 +1554,9 @@ impl App {
         self.copy_flash = None;
         // ...and the completion list from `dabbrev-completion`.
         self.completions = None;
-        // ...and cancels an overdue-but-unshown prefix hint.
+        // ...and cancels an overdue-but-unshown prefix hint or window overlay.
         emacs::prefix::clear(&mut self.prefix_echo);
+        self.show_window_numbers = false;
         if self.prompt.is_some() {
             self.handle_prompt_key(key);
             return;
@@ -1595,6 +1632,11 @@ impl App {
             self.start_prefix(Prefix::Help, "C-h-");
             return;
         }
+        if !ctrl && key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('g') {
+            self.numeric_arg = None;
+            self.start_prefix(Prefix::MetaG, "M-g-");
+            return;
+        }
 
         self.message = None;
         let action = keymap::translate(key);
@@ -1640,17 +1682,29 @@ impl App {
     fn start_prefix(&mut self, prefix: Prefix, hint: &str) {
         self.prefix = prefix;
         self.message = None;
-        self.start_echo(hint);
+        let delay = if prefix == Prefix::MetaG {
+            Duration::from_millis(self.config.ui.window_number_delay_ms)
+        } else {
+            PREFIX_ECHO_DELAY
+        };
+        emacs::prefix::arm(&mut self.prefix_echo, hint, delay);
     }
 
     fn start_echo(&mut self, hint: &str) {
         emacs::prefix::arm(&mut self.prefix_echo, hint, PREFIX_ECHO_DELAY);
     }
 
+    fn show_echo_hint(&mut self, hint: String) {
+        self.message = Some(hint);
+        if self.prefix == Prefix::MetaG {
+            self.show_window_numbers = true;
+        }
+    }
+
     /// Show the pending prefix hint once its delay has elapsed.
     fn echo_pending_prefix(&mut self, now: Instant) {
         if let Some(hint) = emacs::prefix::take_due(&mut self.prefix_echo, now) {
-            self.message = Some(hint);
+            self.show_echo_hint(hint);
         }
     }
 
@@ -1703,6 +1757,23 @@ impl App {
                 KeyCode::Char('a') if ctrl => self.jump_first_unread(),
                 _ => self.undefined("C-c", key),
             },
+            Prefix::MetaG => {
+                let alt = key.modifiers.contains(crossterm::event::KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Char('f') if alt => self.focus_direction(WindowDirection::Right),
+                    KeyCode::Char('b') if alt => self.focus_direction(WindowDirection::Left),
+                    KeyCode::Char('p') if alt => self.focus_direction(WindowDirection::Up),
+                    KeyCode::Char('n') if alt => self.focus_direction(WindowDirection::Down),
+                    KeyCode::Char(d) if !ctrl && !alt && d.is_ascii_digit() => {
+                        if let Some(number) = d.to_digit(10) {
+                            self.focus_window_number(number as u8);
+                        }
+                    }
+                    KeyCode::Esc => {}
+                    KeyCode::Char('g') if ctrl => {}
+                    _ => self.undefined("M-g", key),
+                }
+            }
             Prefix::CtrlCF => match key.code {
                 KeyCode::Char('b') if ctrl => self.insert_format('\u{2}'),
                 KeyCode::Char('i') if ctrl => self.insert_format('\u{1d}'),
@@ -1943,12 +2014,21 @@ impl App {
             MouseEventKind::Moved => {
                 self.mouse = Some((mouse.column, mouse.row));
             }
-            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse = Some((mouse.column, mouse.row));
-                if let Some(url) = self.url_at_screen(mouse.column, mouse.row) {
-                    self.open_url(&url);
+                self.divider_drag = divider_drag_at(&self.dividers, mouse.column, mouse.row);
+                if self.divider_drag.is_none() {
+                    if let Some(url) = self.url_at_screen(mouse.column, mouse.row) {
+                        self.open_url(&url);
+                    }
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(drag) = self.divider_drag.clone() {
+                    drag.resize(&mut self.window_tree, mouse.column, mouse.row);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.divider_drag = None,
             _ => {}
         }
     }
@@ -4016,6 +4096,7 @@ fn scratch_lines() -> Vec<String> {
         "Discovering commands".to_string(),
         "  C-h b          list all key bindings in a *Help* buffer".to_string(),
         "  C-x b          switch buffers".to_string(),
+        "  C-x 2 / C-x 3  split windows; M-g moves between them".to_string(),
         "  C-x C-c        quit".to_string(),
         "  Commands typed in a buffer start with `/` (e.g. /join, /whois).".to_string(),
         String::new(),
@@ -4068,6 +4149,18 @@ fn help_lines() -> Vec<String> {
         "  C-c C-SPC      jump to the next buffer with activity",
         "  C-c C-a        jump to the first unread line",
         "  C-c C-s        switch to the server buffer",
+        "",
+        "Windows",
+        "  C-x 2          split the window below",
+        "  C-x 3          split the window to the right",
+        "  C-x 0          delete the active window",
+        "  C-x 1          delete all other windows",
+        "  C-x o          move to the next window",
+        "  C-x 4 b        switch buffer in the other window",
+        "  M-g M-f/M-b    move focus right / left",
+        "  M-g M-p/M-n    move focus up / down",
+        "  M-g 1-9 / 0    jump to window 1-9 / 10",
+        "  mouse          drag a divider to resize windows",
         "",
         "IRC commands",
         "  C-c C-n        /names",
@@ -6423,6 +6516,254 @@ mod tests {
         assert_ne!(app.active_window, first);
         assert_eq!(app.windows.len(), 2);
         assert!(original < app.buffers.len());
+    }
+
+    #[test]
+    fn m_g_moves_focus_directionally() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+
+        let ids = app.window_ids();
+        let left = ids[0];
+        let right = ids[1];
+        let bottom = ids[2];
+        assert_eq!(app.active_window, left);
+
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+        assert_eq!(app.active_window, right);
+
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::ALT);
+        assert_eq!(app.active_window, left);
+
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::ALT);
+        assert_eq!(app.active_window, bottom);
+
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+        assert_eq!(app.active_window, left);
+    }
+
+    #[test]
+    fn m_g_numbers_jump_and_follow_tree_order() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        let ids = app.window_ids();
+        assert_eq!(app.window_number(ids[0]), Some(1));
+        assert_eq!(app.window_number(ids[1]), Some(2));
+        assert_eq!(app.window_number(ids[2]), Some(3));
+
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        assert_eq!(app.active_window, ids[1]);
+
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('0'), KeyModifiers::NONE);
+        assert_eq!(app.active_window, ids[1]);
+        assert_eq!(app.message.as_deref(), Some("No window 0"));
+    }
+
+    #[test]
+    fn waiting_after_m_g_shows_numbers_until_the_next_key() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+        assert!(!app.show_window_numbers());
+
+        let delay = Duration::from_millis(app.config.ui.window_number_delay_ms);
+        assert_eq!(delay, Duration::from_millis(250));
+        app.echo_pending_prefix(Instant::now() + Duration::from_millis(100));
+        assert!(!app.show_window_numbers());
+        app.echo_pending_prefix(Instant::now() + delay);
+        assert!(app.show_window_numbers());
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.show_window_numbers());
+    }
+
+    #[test]
+    fn dragging_the_vertical_divider_resizes_windows() {
+        use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+
+        let first = app.window_ids()[0];
+        let width = |app: &App, id| {
+            app.window_areas
+                .iter()
+                .find(|(window, _)| *window == id)
+                .unwrap()
+                .1
+                .width
+        };
+        let before = width(&app, first);
+        let divider = app
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == SplitAxis::Right)
+            .cloned()
+            .unwrap();
+        mouse(
+            &mut app,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            divider.rect.x,
+            divider.rect.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            divider.rect.x + 5,
+            divider.rect.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            divider.rect.x + 5,
+            divider.rect.y,
+        );
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        assert_eq!(width(&app, first), before + 5);
+    }
+
+    #[test]
+    fn dragging_the_upper_mode_line_resizes_stacked_windows() {
+        use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+
+        let first = app.window_ids()[0];
+        let height = |app: &App, id| {
+            app.window_areas
+                .iter()
+                .find(|(window, _)| *window == id)
+                .unwrap()
+                .1
+                .height
+        };
+        let before = height(&app, first);
+        let divider = app
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == SplitAxis::Below)
+            .cloned()
+            .unwrap();
+        mouse(
+            &mut app,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            divider.rect.x,
+            divider.rect.y,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            divider.rect.x,
+            divider.rect.y + 3,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            divider.rect.x,
+            divider.rect.y + 3,
+        );
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        assert_eq!(height(&app, first), before + 3);
+    }
+
+    #[test]
+    fn dragging_outside_a_divider_does_not_resize_windows() {
+        use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        let before = app.window_areas.clone();
+
+        mouse(
+            &mut app,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            0,
+            0,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            20,
+            10,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            20,
+            10,
+        );
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        assert_eq!(app.window_areas, before);
+    }
+
+    fn mouse(app: &mut App, kind: crossterm::event::MouseEventKind, column: u16, row: u16) {
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
     }
 
     fn app_without_servers() -> App {

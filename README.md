@@ -34,8 +34,10 @@ The shared `emacs` crate owns the program-agnostic pieces:
 - `theme`, `ui`, `text`, `clipboard` — faces, pane/minibuffer rendering, and
   small helpers
 
-Both programs support Emacs-style window splitting (`C-x 2`, `C-x 3`,
-`C-x 0`, `C-x 1`, `C-x o`); cricr also supports `C-x 4 b`.
+Both programs support Emacs-style windows: `C-x 2`, `C-x 3`, `C-x 0`,
+`C-x 1`, `C-x o`, `C-x 4 b`, directional movement with
+`M-g M-f/b/p/n`, numeric focus with `M-g 1-9/0`, and mouse divider
+dragging.
 
 Program-specific behavior stays in each binary crate.
 

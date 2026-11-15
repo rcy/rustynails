@@ -8,8 +8,6 @@ use serde::Deserialize;
 use cricr_irc::client::{ClientCert, ClientConfig};
 use cricr_irc::sasl::{SaslCredentials, SaslMechanism};
 
-use emacs::theme::Background;
-
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
@@ -317,6 +315,7 @@ pub fn default_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emacs::theme::Background;
 
     #[test]
     fn parses_template() {

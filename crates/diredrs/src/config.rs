@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::shell::ShellProgram;
-use emacs::theme::Background;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -73,6 +72,7 @@ pub fn default_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emacs::theme::Background;
 
     #[test]
     fn parses_template() {

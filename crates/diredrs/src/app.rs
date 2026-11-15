@@ -19,8 +19,8 @@ use crate::config::Config;
 use crate::dired::{Dired, Mark, SortKey};
 use crate::file;
 use crate::hexl;
-use crate::keymap::{self, Action};
 use crate::message_log::MessageLog;
+use emacs::keymap::{self, Action};
 use crate::paste;
 use emacs::input::History;
 use emacs::killring::KillRing;
@@ -6002,13 +6002,18 @@ impl App {
             BackwardWord => self.move_words(-n),
             UpcaseWord => self.case_words(n, true),
             DowncaseWord => self.case_words(n, false),
+            CapitalizeWord => self.capitalize_words(n),
             TransposeChars => self.current_mut().buffer.transpose_chars(),
             TransposeWords => self.current_mut().buffer.transpose_words(),
             DabbrevExpand => self.dabbrev_expand(),
+            DabbrevComplete => self.message = Some("Dabbrev completion is not available".to_string()),
             BeginningOfBuffer => self.current_mut().buffer.beginning_of_buffer(),
             EndOfBuffer => self.current_mut().buffer.end_of_buffer(),
             PageUp => self.page_up(),
             PageDown => self.page_down(),
+            Recenter => self.recenter(arg),
+            Undo => self.message = Some("Undo is not available".to_string()),
+            Redo => self.message = Some("Redo is not available".to_string()),
             DeleteBackward => {
                 if self.check_editable() {
                     self.delete_chars(-n);
@@ -6118,6 +6123,39 @@ impl App {
                 self.current_mut().buffer.backward_word();
             }
         }
+    }
+
+    fn capitalize_words(&mut self, n: i32) {
+        if !self.check_editable() {
+            return;
+        }
+        for _ in 0..n.abs() {
+            if n >= 0 {
+                self.current_mut().buffer.capitalize_word();
+            } else {
+                self.current_mut().buffer.backward_capitalize_word();
+            }
+        }
+    }
+
+    fn recenter(&mut self, arg: Option<ArgState>) {
+        let height = self.viewport_rows.max(1);
+        let row = self.current().buffer.point().row;
+        let line = match arg {
+            Some(a) if !a.digits => height / 2,
+            Some(a) => {
+                let n = a.value();
+                if n < 0 {
+                    height.saturating_sub(n.unsigned_abs() as usize)
+                } else {
+                    (n as usize).min(height - 1)
+                }
+            }
+            None => height / 2,
+        };
+        self.current_mut()
+            .buffer
+            .set_view_top(row.saturating_sub(line), 0);
     }
 
     fn case_words(&mut self, n: i32, up: bool) {

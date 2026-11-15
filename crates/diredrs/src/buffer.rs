@@ -715,6 +715,14 @@ impl Buffer {
         self.backward_case_word(|word| word.iter().flat_map(|c| c.to_lowercase()).collect());
     }
 
+    pub fn capitalize_word(&mut self) {
+        self.case_word(capitalize_text);
+    }
+
+    pub fn backward_capitalize_word(&mut self) {
+        self.backward_case_word(capitalize_text);
+    }
+
     /// Transform the word before point with `transform`, leaving point in
     /// place (like Emacs with a negative argument).
     fn backward_case_word(&mut self, transform: impl Fn(&[char]) -> String) {
@@ -1100,6 +1108,18 @@ impl Buffer {
             self.scroll_sub = psub;
         }
     }
+}
+
+fn capitalize_text(word: &[char]) -> String {
+    let mut out = String::new();
+    for (i, c) in word.iter().enumerate() {
+        if i == 0 {
+            out.extend(c.to_uppercase());
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
 }
 
 fn is_word(c: char) -> bool {

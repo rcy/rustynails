@@ -22,8 +22,8 @@ use crate::buffer::{
 };
 use crate::config::Config;
 use crate::history;
-use crate::keymap::{self, Action};
 use emacs::input::History;
+use emacs::keymap::{self, Action};
 use emacs::killring::KillRing;
 use emacs::search::{Search, SearchDirection};
 use crate::theme::Theme;
@@ -1351,7 +1351,7 @@ impl App {
         self.message = None;
         let action = keymap::translate(key);
         // A newline that arrived inside a paste burst must not send.
-        if action == Action::Send && self.rapid_key {
+        if action == Action::Open && self.rapid_key {
             self.paste_newline();
             return;
         }
@@ -2442,7 +2442,7 @@ impl App {
                     self.current_mut().buffer.insert_char(c);
                 }
             }
-            Send => {
+            Open => {
                 if self.current().buffer.is_irc() && !self.current().buffer.editable() {
                     // RET on a URL opens it; elsewhere in the scrollback it
                     // appends that line to the input, unwrapping it first.
@@ -2481,6 +2481,7 @@ impl App {
             PageUp => self.page_up(),
             PageDown => self.page_down(),
             Recenter => self.recenter(arg),
+            OpenLine => {}
             DeleteBackward => self.delete_chars(-n),
             DeleteForward => self.delete_chars(n),
             Undo => self.undo(),
@@ -5964,7 +5965,7 @@ mod tests {
             .checked_sub(Duration::from_secs(600))
             .unwrap_or_else(Instant::now);
         // ...then the user posts.
-        app.perform(Action::Send);
+            app.perform(Action::Open);
         // A reply moments later is not idle activity: no separator, no badge.
         app.push_line(ch, Line::plain("reply"));
         app.bump_activity(ch, false);

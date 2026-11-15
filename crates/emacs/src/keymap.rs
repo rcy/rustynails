@@ -7,7 +7,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub enum Action {
     None,
     SelfInsert(char),
-    Send,
+    /// `RET`: run the buffer's default action (send input, visit a file, or
+    /// insert a newline in a plain text buffer).
+    Open,
+    /// `C-o`: insert a newline at point, leaving point before it.
+    OpenLine,
     ForwardChar,
     BackwardChar,
     NextLine,
@@ -74,6 +78,7 @@ pub fn translate(key: KeyEvent) -> Action {
             'b' => BackwardChar,
             'n' => NextLine,
             'p' => PrevLine,
+            'o' => OpenLine,
             'a' => BeginningOfLine,
             'e' => EndOfLine,
             'v' => PageDown,
@@ -117,7 +122,7 @@ pub fn translate(key: KeyEvent) -> Action {
             _ => None,
         },
         KeyCode::Char(c) => SelfInsert(c),
-        KeyCode::Enter => Send,
+        KeyCode::Enter => Open,
         KeyCode::Tab => Complete,
         // M-DEL / M-Backspace: kill the word before point.
         KeyCode::Backspace if alt => BackwardKillWord,
@@ -170,13 +175,29 @@ pub fn describe(key: KeyEvent) -> Option<String> {
 /// Whether a Ctrl key is currently held. Used to recover `C-SPC` from
 /// terminals (notably Alacritty on Windows) that report it as a plain space.
 #[cfg(windows)]
-pub(crate) fn ctrl_is_down() -> bool {
+pub fn ctrl_is_down() -> bool {
     const VK_CONTROL: i32 = 0x11;
     #[link(name = "user32")]
     extern "system" {
         fn GetAsyncKeyState(v_key: i32) -> i16;
     }
     unsafe { GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000 != 0 }
+}
+
+/// Promote a lone plain Space to `C-SPC` when Alacritty on Windows has lost the
+/// control modifier. Paste bursts never reach this: they are routed to
+/// `handle_paste` before key translation.
+#[cfg(windows)]
+pub fn promote_ctrl_space(key: &mut KeyEvent, ctrl_down: bool) {
+    if !ctrl_down {
+        return;
+    }
+    if key.code == KeyCode::Char(' ')
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+    {
+        key.modifiers |= KeyModifiers::CONTROL;
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +242,14 @@ mod tests {
         assert_eq!(
             translate(key(KeyCode::Char('l'), KeyModifiers::CONTROL)),
             Action::Recenter
+        );
+    }
+
+    #[test]
+    fn control_o_opens_a_line() {
+        assert_eq!(
+            translate(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            Action::OpenLine
         );
     }
 
@@ -357,6 +386,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn alacritty_ctrl_space_promotion_only_touches_a_lone_space() {
+        let mut space = key(KeyCode::Char(' '), KeyModifiers::NONE);
+        promote_ctrl_space(&mut space, true);
+        assert!(space.modifiers.contains(KeyModifiers::CONTROL));
+
+        let mut plain = key(KeyCode::Char(' '), KeyModifiers::NONE);
+        promote_ctrl_space(&mut plain, false);
+        assert!(!plain.modifiers.contains(KeyModifiers::CONTROL));
+
+        let mut letter = key(KeyCode::Char('a'), KeyModifiers::NONE);
+        promote_ctrl_space(&mut letter, true);
+        assert!(!letter.modifiers.contains(KeyModifiers::CONTROL));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn alacritty_nul_workaround_sets_mark() {
         assert_eq!(
             translate(key(
@@ -368,18 +413,14 @@ mod tests {
     }
 
     #[test]
-    fn plain_char_inserts() {
+    fn plain_char_inserts_and_enter_opens() {
         assert_eq!(
             translate(key(KeyCode::Char('a'), KeyModifiers::NONE)),
             Action::SelfInsert('a')
         );
-    }
-
-    #[test]
-    fn enter_sends() {
         assert_eq!(
             translate(key(KeyCode::Enter, KeyModifiers::NONE)),
-            Action::Send
+            Action::Open
         );
     }
 

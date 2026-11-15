@@ -5,7 +5,6 @@ mod app;
 mod buffer;
 mod config;
 mod history;
-mod keymap;
 mod theme;
 mod ui;
 

@@ -9,7 +9,6 @@ mod dired;
 mod disk;
 mod file;
 mod hexl;
-mod keymap;
 mod message_log;
 mod paste;
 mod shell;

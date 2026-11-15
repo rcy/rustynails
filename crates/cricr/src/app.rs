@@ -487,7 +487,7 @@ impl App {
         let mut buffer = if matches!(kind, Kind::Scratch | Kind::Help) {
             Buffer::text()
         } else {
-            Buffer::new("> ")
+            Buffer::with_prompt("> ")
         };
         buffer.set_prompt_style(self.theme.prompt);
         self.buffers.push(Chan {
@@ -2804,7 +2804,7 @@ impl App {
     fn ensure_scroll_visible(&mut self) {
         let height = self.viewport_rows.max(1);
         let cur = self.current;
-        self.buffers[cur].buffer.ensure_point_visible(height);
+        self.buffers[cur].buffer.ensure_point_visible(height, 0);
     }
 
     fn page_up(&mut self) {

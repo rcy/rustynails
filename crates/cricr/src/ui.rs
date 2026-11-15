@@ -6,23 +6,79 @@ use ratatui::text::{Line as RLine, Span as RSpan, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, Prompt, Viewport};
+use crate::app::{App, Viewport};
 use emacs::ui::*;
+use emacs::window::{SplitAxis, WindowView};
 
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
     let minibuffer = app.minibuffer_height().max(1);
-    let rows = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(minibuffer),
-    ])
-    .split(frame.area());
+    let rows =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(minibuffer)]).split(frame.area());
 
-    let viewport = draw_buffer(frame, app, rows[0]);
-    draw_mode_line(frame, app, rows[1]);
+    let mut panes = Vec::new();
+    let mut dividers = Vec::new();
+    let mut path = Vec::new();
+    collect_panes(
+        app.window_tree(),
+        rows[0],
+        &mut path,
+        &mut panes,
+        &mut dividers,
+    );
+    app.set_window_areas(
+        panes
+            .iter()
+            .map(|(id, buffer_area, _)| (*id, *buffer_area))
+            .collect(),
+    );
+    let active_id = app.active_window_id();
+    let active_area = panes
+        .iter()
+        .find(|(id, _, _)| *id == active_id)
+        .map(|(_, buffer_area, _)| *buffer_area)
+        .unwrap_or(rows[0]);
+    app.prepare_active_view(active_area.width as usize, active_area.height as usize);
+
+    let mut viewport = None;
+    for &(id, buffer_area, mode_area) in &panes {
+        let Some(window) = app.window(id) else {
+            continue;
+        };
+        let active = id == active_id;
+        let view = if active {
+            let buf = &app.buffers[window.buffer].buffer;
+            WindowView {
+                point: buf.point(),
+                scroll: buf.scroll(),
+                scroll_sub: buf.scroll_sub(),
+                width: buf.width(),
+            }
+        } else {
+            window.view
+        };
+        let pane_viewport = draw_buffer(frame, app, window.buffer, view, active, buffer_area);
+        if active {
+            viewport = pane_viewport;
+        }
+        draw_mode_line(
+            frame,
+            app,
+            window.buffer,
+            app.window_number(id),
+            view.point.row + 1,
+            mode_area,
+            active,
+        );
+    }
+    for divider in &dividers {
+        if divider.axis == SplitAxis::Right {
+            draw_vertical_border(frame, divider.rect);
+        }
+    }
+    app.set_dividers(dividers);
     draw_minibuffer(
         frame,
-        rows[2],
+        rows[1],
         MinibufferView {
             prompt: app.prompt_view(),
             completions: app.completions.as_deref(),
@@ -36,22 +92,33 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
     viewport
 }
 
-fn draw_buffer(frame: &mut Frame, app: &App, area: Rect) -> Option<Viewport> {
-    let buf = &app.current().buffer;
+fn draw_buffer(
+    frame: &mut Frame,
+    app: &App,
+    buf_idx: usize,
+    view: WindowView,
+    active: bool,
+    area: Rect,
+) -> Option<Viewport> {
+    let buf = &app.buffers[buf_idx].buffer;
     let height = area.height as usize;
     let width = area.width as usize;
     if height == 0 || width == 0 {
         return None;
     }
 
-    let point = buf.point();
-    let cursor_point = display_point(&app.search, point);
-    let highlights = if app.search.active && !app.search.query.is_empty() {
+    let point = if active { buf.point() } else { view.point };
+    let cursor_point = if active {
+        display_point(&app.search, point)
+    } else {
+        point
+    };
+    let highlights = if active && app.search.active && !app.search.query.is_empty() {
         buf.matches(&app.search.query)
     } else {
         Vec::new()
     };
-    let current_match = if app.search.active {
+    let current_match = if active && app.search.active {
         app.search.match_end.and_then(|end| {
             (end.row == point.row && end.col > point.col).then(|| (point, end.col - point.col))
         })
@@ -94,16 +161,21 @@ fn draw_buffer(frame: &mut Frame, app: &App, area: Rect) -> Option<Viewport> {
         cursor_point.row
     };
 
-    let bottom_anchored = buf.is_irc() && buf.scroll() + height >= buf.len();
-    let top = display_top(buf.scroll(), total, height, cursor_display, bottom_anchored);
+    let scroll = if active { buf.scroll() } else { view.scroll };
+    let bottom_anchored = buf.is_irc() && scroll + height >= buf.len();
+    let top = display_top(scroll, total, height, cursor_display, bottom_anchored);
     let scrollback_end = if buf.is_irc() { prompt_row } else { total };
-    let hover = app.mouse.and_then(|(mx, my)| {
-        if mx < area.x || mx >= area.right() || my < area.y || my >= area.bottom() {
-            return None;
-        }
-        let display = top + (my - area.y) as usize;
-        (display < scrollback_end).then(|| (display, (mx - area.x) as usize))
-    });
+    let hover = if active {
+        app.mouse.and_then(|(mx, my)| {
+            if mx < area.x || mx >= area.right() || my < area.y || my >= area.bottom() {
+                return None;
+            }
+            let display = top + (my - area.y) as usize;
+            (display < scrollback_end).then(|| (display, (mx - area.x) as usize))
+        })
+    } else {
+        None
+    };
     let mut hover_ranges: Vec<(usize, usize, usize)> = Vec::new();
     if let Some((hover_row, hover_col)) = hover {
         if let Some((hover_start, hover_end, url)) = buf.line(hover_row).url_at(hover_col) {
@@ -132,8 +204,9 @@ fn draw_buffer(frame: &mut Frame, app: &App, area: Rect) -> Option<Viewport> {
             let chunk = display - prompt_row;
             if let Some(cells) = prompt_chunks.get(chunk) {
                 let mut cells = cells.clone();
-                if cursor_point.row == prompt_row
-                    && matches!(app.prompt, Prompt::None)
+                if active
+                    && cursor_point.row == prompt_row
+                    && app.prompt.is_none()
                     && app.has_focus()
                     && chunk == cursor_chunk
                 {
@@ -163,45 +236,66 @@ fn draw_buffer(frame: &mut Frame, app: &App, area: Rect) -> Option<Viewport> {
                 }
             }
         }
-        if row == cursor_point.row && matches!(app.prompt, Prompt::None) && app.has_focus() {
+        if active && row == cursor_point.row && app.prompt.is_none() && app.has_focus() {
             place_cursor(&mut cells, cursor_point.col, app.cursor_style);
         }
         lines.push(to_rline(&cells));
     }
 
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
-    Some(Viewport {
+    active.then_some(Viewport {
         area,
         top,
         prompt_row: scrollback_end,
     })
 }
 
-fn draw_mode_line(frame: &mut Frame, app: &App, area: Rect) {
-    let line = app.current().buffer.point().row + 1;
-    let base = RStyle::default().add_modifier(Modifier::REVERSED);
-    let minor = if app.ignore_activity() { " Ignore" } else { "" };
+fn draw_mode_line(
+    frame: &mut Frame,
+    app: &App,
+    idx: usize,
+    number: Option<u8>,
+    line: usize,
+    area: Rect,
+    active: bool,
+) {
+    let base = if active {
+        RStyle::default().add_modifier(Modifier::REVERSED)
+    } else {
+        RStyle::default().add_modifier(Modifier::REVERSED | Modifier::DIM)
+    };
+    let number = number
+        .map(|number| number.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let minor = if active && app.buffers[idx].ignore_activity {
+        " Ignore"
+    } else {
+        ""
+    };
     let mut spans = vec![RSpan::styled(
         format!(
-            " {}  ({}){minor}  L{} ",
-            app.mode_line_name(),
-            app.mode_line_mode(),
+            " {}  {}  ({}){minor}  L{} ",
+            number,
+            app.mode_line_name_for(idx),
+            app.mode_line_mode_for(idx),
             line
         ),
         base,
     )];
 
-    let entries = app.activity_entries();
-    if !entries.is_empty() {
-        spans.push(RSpan::styled(" ", base));
-        spans.push(RSpan::styled("[", base));
-        for (i, (name, style)) in entries.iter().enumerate() {
-            if i > 0 {
-                spans.push(RSpan::styled(",", base));
+    if active {
+        let entries = app.activity_entries();
+        if !entries.is_empty() {
+            spans.push(RSpan::styled(" ", base));
+            spans.push(RSpan::styled("[", base));
+            for (i, (name, style)) in entries.iter().enumerate() {
+                if i > 0 {
+                    spans.push(RSpan::styled(",", base));
+                }
+                spans.push(RSpan::styled(name.clone(), track_style(base, *style)));
             }
-            spans.push(RSpan::styled(name.clone(), track_style(base, *style)));
+            spans.push(RSpan::styled("] ", base));
         }
-        spans.push(RSpan::styled("] ", base));
     }
 
     frame.render_widget(Paragraph::new(RLine::from(spans)).style(base), area);

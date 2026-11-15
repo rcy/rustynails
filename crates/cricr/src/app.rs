@@ -27,6 +27,10 @@ use emacs::killring::KillRing;
 use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
+use emacs::window::{
+    capture_view, remove_leaf, restore_view, split_leaf, Divider, SplitAxis, Window,
+    WindowHistoryEntry, WindowId, WindowTree, WindowView,
+};
 
 /// What kind of conversation a buffer represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +47,9 @@ pub enum Kind {
 /// What an active minibuffer prompt is asking for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CricrPromptKind {
-    SwitchBuffer,
+    SwitchBuffer {
+        other_window: bool,
+    },
     BrowseUrl,
     /// Set the channel topic; the current topic is shown as a default
     /// (`C-c C-t`).
@@ -63,6 +69,8 @@ enum Prefix {
     #[default]
     None,
     CtrlX,
+    /// `C-x 4` (`C-x 4 b`).
+    CtrlX4,
     CtrlC,
     CtrlCF,
     Help,
@@ -189,6 +197,7 @@ impl emacs::registry::BufferHost for App {
     }
 
     fn before_switch(&mut self, old: usize, _new: usize) {
+        self.save_active_view();
         if !self.in_next_active {
             // Switching any other way ends a `C-c C-SPC` run.
             self.next_active_origin = None;
@@ -205,6 +214,8 @@ impl emacs::registry::BufferHost for App {
         if self.buffers[new].buffer.at_end() {
             self.buffers[new].buffer.end_of_buffer();
         }
+        let view = capture_view(&self.buffers[new].buffer);
+        self.set_window_buffer(self.active_window, new, view);
     }
 
     fn prepare_kill(&mut self, idx: usize) -> Result<Self::KillData, String> {
@@ -252,9 +263,21 @@ impl emacs::registry::BufferHost for App {
 
     fn remove_entry(&mut self, idx: usize) {
         self.buffers.remove(idx);
+        self.drawn_buffer = None;
     }
 
     fn after_remove(&mut self, idx: usize, _data: Self::KillData) {
+        for window in &mut self.windows {
+            if let Some(buffer) = emacs::registry::index_after_removing(window.buffer, idx) {
+                window.buffer = buffer;
+            }
+            window.prev_buffers.retain(|entry| entry.buffer != idx);
+            for entry in &mut window.prev_buffers {
+                if entry.buffer > idx {
+                    entry.buffer -= 1;
+                }
+            }
+        }
         if self.current > idx {
             self.current -= 1;
         } else if self.current == idx {
@@ -332,8 +355,18 @@ pub struct App {
     pub kill_ring: KillRing,
     /// Height (in rows) of the buffer view, from the last draw.
     pub viewport_rows: usize,
+    /// Width (in columns) of the active window, from the last draw.
+    pub viewport_cols: usize,
     /// Screen geometry from the last draw, for mouse hit-testing.
     viewport: Option<Viewport>,
+    windows: Vec<Window>,
+    active_window: WindowId,
+    window_tree: WindowTree,
+    next_window_id: WindowId,
+    window_areas: Vec<(WindowId, Rect)>,
+    dividers: Vec<Divider>,
+    /// The active buffer index last painted, so a switch forces a full repaint.
+    drawn_buffer: Option<usize>,
     /// Last mouse position, used to underline the URL under the pointer.
     pub mouse: Option<(u16, u16)>,
     /// Whether the terminal window currently has focus.
@@ -410,7 +443,15 @@ impl App {
             completions: None,
             kill_ring: KillRing::new(),
             viewport_rows: 20,
+            viewport_cols: 80,
             viewport: None,
+            windows: Vec::new(),
+            active_window: 0,
+            window_tree: WindowTree::Leaf(0),
+            next_window_id: 1,
+            window_areas: Vec::new(),
+            dividers: Vec::new(),
+            drawn_buffer: None,
             mouse: None,
             focused: true,
             idle_mark: IDLE_MARK,
@@ -452,6 +493,16 @@ impl App {
             .set_content(scratch_lines().into_iter().map(Line::plain).collect());
         app.current = app.servers.first().map(|s| s.buffer).unwrap_or(scratch);
         app.previous = scratch;
+        let id = app.next_window_id;
+        app.next_window_id += 1;
+        app.windows.push(Window {
+            id,
+            buffer: app.current,
+            view: capture_view(&app.buffers[app.current].buffer),
+            prev_buffers: Vec::new(),
+        });
+        app.active_window = id;
+        app.window_tree = WindowTree::Leaf(id);
         app
     }
 
@@ -869,6 +920,212 @@ impl App {
         emacs::registry::switch_to(self, idx);
     }
 
+    pub(crate) fn window_tree(&self) -> &WindowTree {
+        &self.window_tree
+    }
+
+    pub(crate) fn active_window_id(&self) -> WindowId {
+        self.active_window
+    }
+
+    pub(crate) fn window(&self, id: WindowId) -> Option<&Window> {
+        self.windows.iter().find(|window| window.id == id)
+    }
+
+    pub(crate) fn set_window_areas(&mut self, areas: Vec<(WindowId, Rect)>) {
+        self.window_areas = areas;
+    }
+
+    pub(crate) fn set_dividers(&mut self, dividers: Vec<Divider>) {
+        self.dividers = dividers;
+    }
+
+    pub(crate) fn window_number(&self, id: WindowId) -> Option<u8> {
+        let index = self.window_ids().iter().position(|window| *window == id)?;
+        (index < 9).then_some(index as u8 + 1)
+    }
+
+    pub(crate) fn prepare_active_view(&mut self, width: usize, height: usize) {
+        self.viewport_cols = width.max(1);
+        self.viewport_rows = height.max(1);
+        let i = self.current;
+        self.buffers[i].buffer.set_width(width.max(1));
+        let margin = 0;
+        self.buffers[i]
+            .buffer
+            .ensure_point_visible(height.max(1), margin);
+    }
+
+    fn window_ids(&self) -> Vec<WindowId> {
+        let mut ids = Vec::with_capacity(self.windows.len());
+        emacs::window::window_ids(&self.window_tree, &mut ids);
+        ids
+    }
+
+    fn save_active_view(&mut self) {
+        let view = capture_view(&self.buffers[self.current].buffer);
+        if let Some(window) = self
+            .windows
+            .iter_mut()
+            .find(|window| window.id == self.active_window)
+        {
+            window.buffer = self.current;
+            window.view = view;
+        }
+    }
+
+    fn record_window_buffer(&mut self, id: WindowId) {
+        let Some(pos) = self.windows.iter().position(|window| window.id == id) else {
+            return;
+        };
+        let (buffer, view) = (self.windows[pos].buffer, self.windows[pos].view);
+        if buffer >= self.buffers.len() {
+            return;
+        }
+        let history = &mut self.windows[pos].prev_buffers;
+        history.retain(|entry| entry.buffer != buffer);
+        history.insert(0, WindowHistoryEntry { buffer, view });
+        history.truncate(16);
+    }
+
+    fn set_window_buffer(&mut self, id: WindowId, idx: usize, view: WindowView) {
+        if idx >= self.buffers.len() {
+            return;
+        }
+        let Some(pos) = self.windows.iter().position(|window| window.id == id) else {
+            return;
+        };
+        if self.windows[pos].buffer == idx {
+            self.windows[pos].view = view;
+            return;
+        }
+        self.record_window_buffer(id);
+        let window = &mut self.windows[pos];
+        window.buffer = idx;
+        window.view = view;
+    }
+
+    fn select_window(&mut self, id: WindowId) {
+        if id == self.active_window {
+            return;
+        }
+        let Some(pos) = self.windows.iter().position(|window| window.id == id) else {
+            return;
+        };
+        self.save_active_view();
+        let (buffer, view) = {
+            let window = &self.windows[pos];
+            (window.buffer, window.view)
+        };
+        if buffer != self.current {
+            self.previous = self.current;
+        }
+        self.active_window = id;
+        self.current = buffer;
+        restore_view(&mut self.buffers[buffer].buffer, view);
+        self.buffers[buffer].unread = 0;
+        self.buffers[buffer].mentioned = false;
+    }
+
+    fn split_active_window(&mut self, axis: SplitAxis) {
+        let too_small = match axis {
+            SplitAxis::Below => self.viewport_rows < 3,
+            SplitAxis::Right => self.viewport_cols < 4,
+        };
+        if too_small {
+            self.message = Some("Window too small to split".to_string());
+            return;
+        }
+        self.save_active_view();
+        let old = self.active_window;
+        let new_id = self.next_window_id;
+        self.next_window_id += 1;
+        self.windows.push(Window {
+            id: new_id,
+            buffer: self.current,
+            view: capture_view(&self.buffers[self.current].buffer),
+            prev_buffers: Vec::new(),
+        });
+        if !split_leaf(&mut self.window_tree, old, axis, new_id) {
+            self.windows.pop();
+        }
+    }
+
+    fn delete_active_window(&mut self) {
+        if self.windows.len() <= 1 {
+            self.message = Some("Only one window".to_string());
+            return;
+        }
+        let old = self.active_window;
+        let before = self.window_ids();
+        let pos = before.iter().position(|id| *id == old).unwrap_or(0);
+        let tree = std::mem::replace(&mut self.window_tree, WindowTree::Leaf(old));
+        self.window_tree = remove_leaf(tree, old).unwrap_or(WindowTree::Leaf(old));
+        self.windows.retain(|window| window.id != old);
+        let after = self.window_ids();
+        let Some(new_id) = after.get(pos).copied().or_else(|| after.last().copied()) else {
+            return;
+        };
+        let (buffer, view) = {
+            let window = self.windows.iter().find(|w| w.id == new_id).unwrap();
+            (window.buffer, window.view)
+        };
+        self.active_window = new_id;
+        self.current = buffer;
+        restore_view(&mut self.buffers[buffer].buffer, view);
+    }
+
+    fn delete_other_windows(&mut self) {
+        if self.windows.len() <= 1 {
+            self.message = Some("Only one window".to_string());
+            return;
+        }
+        let active = self.active_window;
+        self.save_active_view();
+        self.windows.retain(|window| window.id == active);
+        self.window_tree = WindowTree::Leaf(active);
+    }
+
+    fn other_window(&mut self) {
+        let ids = self.window_ids();
+        if ids.len() <= 1 {
+            self.message = Some("Only one window".to_string());
+            return;
+        }
+        let pos = ids
+            .iter()
+            .position(|id| *id == self.active_window)
+            .unwrap_or(0);
+        self.select_window(ids[(pos + 1) % ids.len()]);
+    }
+
+    fn next_window_id(&self) -> Option<WindowId> {
+        let ids = self.window_ids();
+        if ids.len() <= 1 {
+            return None;
+        }
+        let pos = ids
+            .iter()
+            .position(|id| *id == self.active_window)
+            .unwrap_or(0);
+        Some(ids[(pos + 1) % ids.len()])
+    }
+
+    fn switch_buffer_in_other_window(&mut self, idx: usize) {
+        if self.windows.len() == 1 {
+            let axis = if self.viewport_cols >= self.viewport_rows {
+                SplitAxis::Right
+            } else {
+                SplitAxis::Below
+            };
+            self.split_active_window(axis);
+        }
+        if let Some(other) = self.next_window_id() {
+            self.select_window(other);
+            self.switch_to(idx);
+        }
+    }
+
     fn scratch_index(&self) -> Option<usize> {
         self.buffers.iter().position(|b| b.kind == Kind::Scratch)
     }
@@ -1032,19 +1289,29 @@ impl App {
     }
 
     /// Whether activity in the current buffer is ignored.
+    #[allow(dead_code)]
     pub fn ignore_activity(&self) -> bool {
         self.current().ignore_activity
     }
 
     /// The buffer name shown in the mode line.
     pub fn mode_line_name(&self) -> String {
-        self.current().target.clone()
+        self.mode_line_name_for(self.current)
+    }
+
+    pub fn mode_line_name_for(&self, idx: usize) -> String {
+        self.buffers[idx].target.clone()
     }
 
     /// The indicator shown in parentheses in the mode line: the server name
     /// for IRC buffers, or the major mode for the scratch buffer.
+    #[allow(dead_code)]
     pub fn mode_line_mode(&self) -> String {
-        let chan = self.current();
+        self.mode_line_mode_for(self.current)
+    }
+
+    pub fn mode_line_mode_for(&self, idx: usize) -> String {
+        let chan = &self.buffers[idx];
         match chan.kind {
             Kind::Scratch => "Fundamental".to_string(),
             Kind::Help => "Help".to_string(),
@@ -1397,11 +1664,21 @@ impl App {
             Prefix::None => {}
             Prefix::CtrlX => match key.code {
                 KeyCode::Char('c') if ctrl => self.should_quit = true,
+                KeyCode::Char('2') => self.split_active_window(SplitAxis::Below),
+                KeyCode::Char('3') => self.split_active_window(SplitAxis::Right),
+                KeyCode::Char('0') => self.delete_active_window(),
+                KeyCode::Char('1') => self.delete_other_windows(),
+                KeyCode::Char('o') => self.other_window(),
+                KeyCode::Char('4') => self.start_prefix(Prefix::CtrlX4, "C-x 4-"),
                 KeyCode::Char('b') => self.start_switch_buffer(),
                 KeyCode::Char('k') => self.start_kill_buffer(),
                 KeyCode::Char('x') if ctrl => self.exchange_point_and_mark(),
                 KeyCode::Char('g') if ctrl => self.message = Some("Quit".to_string()),
                 _ => self.undefined("C-x", key),
+            },
+            Prefix::CtrlX4 => match key.code {
+                KeyCode::Char('b') => self.start_switch_buffer_other_window(),
+                _ => self.undefined("C-x 4", key),
             },
             Prefix::CtrlC => match key.code {
                 KeyCode::Char('b') if ctrl => self.start_browse_url(),
@@ -1557,7 +1834,13 @@ impl App {
     }
 
     fn start_switch_buffer(&mut self) {
-        self.prompt = Some(self.start_prompt(CricrPromptKind::SwitchBuffer));
+        self.prompt = Some(self.start_prompt(CricrPromptKind::SwitchBuffer {
+            other_window: false,
+        }));
+    }
+
+    fn start_switch_buffer_other_window(&mut self) {
+        self.prompt = Some(self.start_prompt(CricrPromptKind::SwitchBuffer { other_window: true }));
     }
 
     fn start_browse_url(&mut self) {
@@ -1889,7 +2172,7 @@ impl App {
             return;
         };
         let candidates = match &edit.kind {
-            CricrPromptKind::SwitchBuffer => self
+            CricrPromptKind::SwitchBuffer { .. } => self
                 .switch_candidates(&edit.input)
                 .into_iter()
                 .map(|i| self.buffers[i].target.clone())
@@ -1970,7 +2253,7 @@ impl App {
         }
         let count = match self.prompt.as_ref() {
             Some(edit) => match &edit.kind {
-                CricrPromptKind::SwitchBuffer => self.switch_candidates(&edit.input).len(),
+                CricrPromptKind::SwitchBuffer { .. } => self.switch_candidates(&edit.input).len(),
                 CricrPromptKind::BrowseUrl => self.url_candidates(&edit.input).len(),
                 CricrPromptKind::KillBuffer => self.kill_candidates(&edit.input).len(),
                 CricrPromptKind::Topic { .. } => 0,
@@ -2034,22 +2317,25 @@ impl App {
             return;
         };
         match edit.kind {
-            CricrPromptKind::SwitchBuffer => {
+            CricrPromptKind::SwitchBuffer { other_window } => {
                 let candidates = self.switch_candidates(&edit.input);
                 let selected = edit.selected_index(candidates.len());
-                if let Some(&i) = candidates.get(selected) {
-                    self.switch_to(i);
+                let target = if let Some(&i) = candidates.get(selected) {
+                    Some(i)
                 } else if edit.input.trim().is_empty() {
                     let prev = self.previous;
-                    if prev < self.buffers.len() {
-                        self.switch_to(prev);
+                    (prev < self.buffers.len()).then_some(prev)
+                } else {
+                    self.buffers
+                        .iter()
+                        .position(|b| b.target == edit.input.trim())
+                };
+                if let Some(i) = target {
+                    if other_window {
+                        self.switch_buffer_in_other_window(i);
+                    } else {
+                        self.switch_to(i);
                     }
-                } else if let Some(i) = self
-                    .buffers
-                    .iter()
-                    .position(|b| b.target == edit.input.trim())
-                {
-                    self.switch_to(i);
                 } else {
                     self.message = Some(format!("No such buffer: {}", edit.input.trim()));
                 }
@@ -2157,7 +2443,7 @@ impl App {
     pub fn prompt_view(&self) -> Option<(String, usize, Vec<String>, usize)> {
         let edit = self.prompt.as_ref()?;
         let (prefix, candidates) = match &edit.kind {
-            CricrPromptKind::SwitchBuffer => {
+            CricrPromptKind::SwitchBuffer { .. } => {
                 let names = self
                     .switch_candidates(&edit.input)
                     .into_iter()
@@ -4069,7 +4355,7 @@ mod tests {
         assert!(app
             .prompt
             .as_ref()
-            .is_some_and(|edit| edit.kind == CricrPromptKind::SwitchBuffer));
+            .is_some_and(|edit| matches!(edit.kind, CricrPromptKind::SwitchBuffer { .. })));
         assert!(!app.should_quit);
     }
 
@@ -4330,7 +4616,7 @@ mod tests {
         assert!(app
             .prompt
             .as_ref()
-            .is_some_and(|edit| edit.kind == CricrPromptKind::SwitchBuffer));
+            .is_some_and(|edit| matches!(edit.kind, CricrPromptKind::SwitchBuffer { .. })));
         press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
         assert!(app.prompt.is_none());
         assert_eq!(app.message.as_deref(), Some("Quit"));
@@ -6098,6 +6384,60 @@ mod tests {
         cfg
     }
 
+    #[test]
+    fn c_x_splits_and_deletes_windows() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        assert_eq!(app.windows.len(), 2);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::NONE);
+        assert_eq!(app.windows.len(), 1);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        assert_eq!(app.windows.len(), 2);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('0'), KeyModifiers::NONE);
+        assert_eq!(app.windows.len(), 1);
+    }
+
+    #[test]
+    fn c_x_o_moves_between_windows() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        let first = app.active_window;
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_ne!(app.active_window, first);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_eq!(app.active_window, first);
+    }
+
+    #[test]
+    fn c_x_4_b_switches_the_other_window() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let first = app.active_window;
+        app.switch_to(a);
+        let original = app.current;
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('4'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        for c in "#a".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.current, a);
+        assert_ne!(app.active_window, first);
+        assert_eq!(app.windows.len(), 2);
+        assert!(original < app.buffers.len());
+    }
+
     fn app_without_servers() -> App {
         let (tx, _rx) = mpsc::unbounded_channel();
         App::new(test_config(), tx)
@@ -6398,7 +6738,9 @@ mod tests {
         let mut app = app_without_servers();
         let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
         app.prompt = Some(emacs::prompt::PromptEdit::with_input(
-            CricrPromptKind::SwitchBuffer,
+            CricrPromptKind::SwitchBuffer {
+                other_window: false,
+            },
             "#a".to_string(),
         ));
         app.commit_prompt();
@@ -6415,7 +6757,9 @@ mod tests {
         app.switch_to(a);
         app.switch_to(b);
         app.prompt = Some(emacs::prompt::PromptEdit::new(
-            CricrPromptKind::SwitchBuffer,
+            CricrPromptKind::SwitchBuffer {
+                other_window: false,
+            },
         ));
         let names: Vec<String> = app
             .switch_candidates("")

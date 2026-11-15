@@ -20,6 +20,7 @@ use crate::dired::{Dired, Mark, SortKey};
 use crate::file;
 use crate::hexl;
 use crate::message_log::MessageLog;
+use emacs::arg::ArgState;
 use emacs::keymap::{self, Action};
 use crate::paste;
 use emacs::input::History;
@@ -312,48 +313,6 @@ enum Prefix {
     Help,
     /// Dired's `*` marking prefix (`* !`, `* .`).
     Star,
-}
-
-/// A numeric argument being built with `C-u`, `M-<digit>`, or `M--`
-/// (Emacs's universal argument).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ArgState {
-    magnitude: u32,
-    sign: i32,
-    digits: bool,
-}
-
-impl ArgState {
-    fn value(self) -> i32 {
-        let mag = self.magnitude.min(i32::MAX as u32) as i32;
-        self.sign * mag
-    }
-
-    /// Emacs's `universal-argument--description`: a bare `C-u` for 4, repeated
-    /// `C-u` words for its powers, and explicit numbers for typed arguments.
-    fn description(self) -> String {
-        if self.digits {
-            return format!("C-u {}", self.value());
-        }
-        if self.sign < 0 {
-            return if self.magnitude == 1 {
-                "C-u -".to_string()
-            } else {
-                format!("C-u -{}", self.magnitude)
-            };
-        }
-        let mut n = self.magnitude;
-        let mut description = String::from("C-u");
-        while n > 4 && n % 4 == 0 {
-            description.push_str(" C-u");
-            n /= 4;
-        }
-        if n == 4 {
-            description
-        } else {
-            format!("C-u {n}")
-        }
-    }
 }
 
 /// The kind of the previous editing command, for kill/yank chaining.
@@ -3533,71 +3492,11 @@ impl App {
     /// Handle keys that build the universal/numeric argument. Returns `true`
     /// when the key was consumed.
     fn handle_argument(&mut self, key: KeyEvent, ctrl: bool) -> bool {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Char('u') if ctrl => {
-                let arg = self.numeric_arg.get_or_insert(ArgState {
-                    magnitude: 1,
-                    sign: 1,
-                    digits: false,
-                });
-                arg.magnitude = arg.magnitude.saturating_mul(4);
-                self.show_argument();
-                true
-            }
-            KeyCode::Char('-') if alt => {
-                match &mut self.numeric_arg {
-                    Some(arg) => arg.sign = -arg.sign,
-                    None => {
-                        self.numeric_arg = Some(ArgState {
-                            magnitude: 1,
-                            sign: -1,
-                            digits: false,
-                        })
-                    }
-                }
-                self.show_argument();
-                true
-            }
-            KeyCode::Char('-') if !ctrl && self.numeric_arg.is_some() => {
-                if let Some(arg) = &mut self.numeric_arg {
-                    arg.sign = -arg.sign;
-                }
-                self.show_argument();
-                true
-            }
-            KeyCode::Char(d) if d.is_ascii_digit() && alt => {
-                self.push_argument_digit(d);
-                self.show_argument();
-                true
-            }
-            KeyCode::Char(d) if d.is_ascii_digit() && !ctrl && self.numeric_arg.is_some() => {
-                self.push_argument_digit(d);
-                self.show_argument();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn push_argument_digit(&mut self, d: char) {
-        let n = d.to_digit(10).unwrap_or(0);
-        match &mut self.numeric_arg {
-            Some(arg) if arg.digits => {
-                arg.magnitude = arg.magnitude.saturating_mul(10).saturating_add(n);
-            }
-            Some(arg) => {
-                arg.magnitude = n;
-                arg.digits = true;
-            }
-            None => {
-                self.numeric_arg = Some(ArgState {
-                    magnitude: n,
-                    sign: 1,
-                    digits: true,
-                })
-            }
+        if emacs::arg::handle_key(&mut self.numeric_arg, key, ctrl) {
+            self.show_argument();
+            true
+        } else {
+            false
         }
     }
 
@@ -3609,7 +3508,7 @@ impl App {
     }
 
     fn take_arg(&mut self) -> i32 {
-        self.numeric_arg.take().map(ArgState::value).unwrap_or(1)
+        emacs::arg::take(&mut self.numeric_arg)
     }
 
     /// Begin an incomplete key sequence and arrange for its hint to be

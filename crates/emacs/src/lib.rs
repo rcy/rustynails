@@ -3,6 +3,7 @@
 //! The modules here are program-agnostic: buffers, key translation, the kill
 //! ring, input history, and incremental-search state.
 
+pub mod arg;
 pub mod buffer;
 pub mod input;
 pub mod isearch;

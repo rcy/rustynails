@@ -19,6 +19,7 @@ use cricr_irc::{ClientCommand, ClientConfig, ClientHandle, Event};
 use crate::buffer::{extract_url, Buffer, Color, Line, Pos, Span, Style};
 use crate::config::Config;
 use crate::history;
+use emacs::arg::ArgState;
 use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::killring::KillRing;
@@ -76,27 +77,6 @@ enum Prefix {
     CtrlC,
     CtrlCF,
     Help,
-}
-
-/// A numeric argument being built with `C-u`, `M-<digit>`, or `M--`
-/// (Emacs's universal argument).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ArgState {
-    /// Unsigned magnitude.
-    magnitude: u32,
-    /// `+1` or `-1`.
-    sign: i32,
-    /// Whether a digit has been typed (so further digits append rather than
-    /// replace the initial `C-u`/`M--` value).
-    digits: bool,
-}
-
-impl ArgState {
-    /// The signed value, clamped to `i32`.
-    fn value(self) -> i32 {
-        let mag = self.magnitude.min(i32::MAX as u32) as i32;
-        self.sign * mag
-    }
 }
 
 /// The kind of the previous editing command, for kill/yank chaining.
@@ -1374,75 +1354,11 @@ impl App {
     /// Handle keys that build the universal/numeric argument. Returns `true`
     /// when the key was consumed.
     fn handle_argument(&mut self, key: crossterm::event::KeyEvent, ctrl: bool) -> bool {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            // C-u: default 4, and each additional C-u multiplies by 4.
-            KeyCode::Char('u') if ctrl => {
-                let arg = self.numeric_arg.get_or_insert(ArgState {
-                    magnitude: 1,
-                    sign: 1,
-                    digits: false,
-                });
-                arg.magnitude = arg.magnitude.saturating_mul(4);
-                self.show_argument();
-                true
-            }
-            // M--: negative argument (default -1), or flip the sign.
-            KeyCode::Char('-') if alt => {
-                match &mut self.numeric_arg {
-                    Some(arg) => arg.sign = -arg.sign,
-                    None => {
-                        self.numeric_arg = Some(ArgState {
-                            magnitude: 1,
-                            sign: -1,
-                            digits: false,
-                        })
-                    }
-                }
-                self.show_argument();
-                true
-            }
-            // A bare `-` while building an argument flips the sign.
-            KeyCode::Char('-') if !ctrl && self.numeric_arg.is_some() => {
-                if let Some(arg) = &mut self.numeric_arg {
-                    arg.sign = -arg.sign;
-                }
-                self.show_argument();
-                true
-            }
-            // M-<digit> starts a numeric argument; digits extend it.
-            KeyCode::Char(d) if d.is_ascii_digit() && alt => {
-                self.push_argument_digit(d);
-                self.show_argument();
-                true
-            }
-            KeyCode::Char(d) if d.is_ascii_digit() && !ctrl && self.numeric_arg.is_some() => {
-                self.push_argument_digit(d);
-                self.show_argument();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn push_argument_digit(&mut self, d: char) {
-        let n = d.to_digit(10).unwrap_or(0);
-        match &mut self.numeric_arg {
-            Some(arg) if arg.digits => {
-                arg.magnitude = arg.magnitude.saturating_mul(10).saturating_add(n);
-            }
-            Some(arg) => {
-                arg.magnitude = n;
-                arg.digits = true;
-            }
-            None => {
-                self.numeric_arg = Some(ArgState {
-                    magnitude: n,
-                    sign: 1,
-                    digits: true,
-                })
-            }
+        if emacs::arg::handle_key(&mut self.numeric_arg, key, ctrl) {
+            self.show_argument();
+            true
+        } else {
+            false
         }
     }
 
@@ -1454,7 +1370,7 @@ impl App {
 
     /// Consume the pending numeric argument, returning it (default `1`).
     fn take_arg(&mut self) -> i32 {
-        self.numeric_arg.take().map(ArgState::value).unwrap_or(1)
+        emacs::arg::take(&mut self.numeric_arg)
     }
 
     /// Begin an incomplete key sequence and arrange for its hint to be

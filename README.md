@@ -22,11 +22,15 @@ The shared `emacs` crate owns the program-agnostic pieces:
 - `buffer` — styled lines, point/mark/mark ring, visual-row scrolling,
   prompt-aware and read-only buffers
 - `keymap` — Emacs key translation
+- `edit` — shared text-editing commands
 - `prompt` — minibuffer prompt editing
 - `isearch` — incremental search
 - `arg` — universal/numeric arguments
-- `input`, `killring`, `search` — editor state
-- `theme`, `ui` — faces and ratatui rendering helpers
+- `kill` — kill/yank commands and clipboard mirroring
+- `input`, `killring`, `search`, `state` — editor state
+- `window` — window layout tree and helpers
+- `config` — the shared `[ui]` section
+- `theme`, `ui`, `text`, `clipboard` — faces, rendering, and small helpers
 
 Program-specific behavior stays in each binary crate.
 

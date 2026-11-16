@@ -2,7 +2,7 @@
 
 use ratatui::layout::Rect;
 
-use crate::buffer::{Buffer, Pos};
+use crate::buffer::{Buffer, Pos, RowMap};
 
 /// A window's saved view of its buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +278,28 @@ impl WindowSet {
         for window in &mut self.windows {
             if window.buffer == buffer {
                 window.view = view;
+            }
+        }
+    }
+
+    /// Translate every stored view of `buffer` through a rewrap's row map.
+    pub fn remap_buffer_views(&mut self, buffer: usize, source: &Buffer, map: &RowMap) {
+        let remap = |view: &mut WindowView| {
+            let last = source.last_row();
+            let row = map.get(view.point.row).min(last);
+            let col = view.point.col.min(source.line(row).char_len());
+            view.point = Pos::new(row, col);
+            view.scroll = map.get(view.scroll).min(last);
+            view.scroll_sub = 0;
+        };
+        for window in &mut self.windows {
+            if window.buffer == buffer {
+                remap(&mut window.view);
+            }
+            for entry in &mut window.prev_buffers {
+                if entry.buffer == buffer {
+                    remap(&mut entry.view);
+                }
             }
         }
     }
@@ -755,6 +777,33 @@ mod tests {
             scroll_sub: 0,
             width: 80,
         }
+    }
+
+    #[test]
+    fn remap_buffer_views_follows_a_rewrap() {
+        use crate::buffer::Line;
+
+        let line = Line::plain("word ".repeat(10).trim_end().to_string());
+        let mut source = Buffer::read_only_from(line.wrap(20));
+        let map = source.rewrap_lines(80);
+
+        let mut set = WindowSet::new(
+            0,
+            WindowView {
+                point: Pos::new(2, 3),
+                scroll: 2,
+                scroll_sub: 1,
+                width: 20,
+            },
+        );
+        let id = set.active_id();
+        set.remap_buffer_views(0, &source, &map);
+
+        let view = set.window(id).unwrap().view;
+        assert_eq!(view.point.row, 0);
+        assert!(view.point.col <= source.line(0).char_len());
+        assert_eq!(view.scroll, 0);
+        assert_eq!(view.scroll_sub, 0);
     }
 
     #[test]

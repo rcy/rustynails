@@ -48,7 +48,8 @@ pub struct UiConfig {
     pub timestamp_format: String,
     /// `rcirc`: scrollback lines kept per buffer.
     pub scrollback_lines: usize,
-    /// `rcirc`: word-wrap messages at this many columns (0 disables wrapping).
+    /// `rcirc`: maximum word-wrap width in columns; narrower windows wrap
+    /// sooner (0 disables wrapping).
     pub fill_column: usize,
     /// `rcirc`: show buffers with pending activity in the terminal title.
     pub title_badge: bool,

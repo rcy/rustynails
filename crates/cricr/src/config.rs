@@ -151,7 +151,7 @@ tls = true
 [ui]
 timestamp_format = "%H:%M"
 scrollback_lines = 100000
-fill_column = 80      # word-wrap messages at this column (0 = off)
+fill_column = 80      # max word-wrap column; narrow windows wrap sooner (0 = off)
 clipboard = true      # mirror kills/copies to the system clipboard (OSC 52)
 title_badge = true    # show buffers with activity in the terminal title (OSC 2)
 background = "dark"   # or "light"

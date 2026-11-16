@@ -143,9 +143,11 @@ pub struct Chan {
     /// Monotonic stamp of the most recent visit, for buffer-list ordering.
     pub last_visited: u64,
     /// Last timestamp printed, so repeats can be blanked.
-    pub last_timestamp: String,
+    last_timestamp: String,
     /// Year*12 + month of the last line seen, for month date separators.
     last_month: Option<i32>,
+    /// Width the buffer's scrollback is currently wrapped at.
+    pub wrap_width: usize,
     pub topic: Option<String>,
 }
 
@@ -812,6 +814,7 @@ impl App {
             last_visited: 0,
             last_timestamp: String::new(),
             last_month: None,
+            wrap_width: self.fill_column,
             topic: None,
         });
         let idx = self.buffers.len() - 1;
@@ -840,13 +843,14 @@ impl App {
         // Render/re-wrap in order so the timestamp column dedups as it did live.
         self.buffers[idx].last_timestamp.clear();
         self.buffers[idx].last_month = None;
+        let wrap_width = self.buffers[idx].wrap_width;
         let mut wrapped: Vec<Line> = Vec::new();
         for (time, body) in entries {
             if let Some(marker) = self.take_date_marker(idx, time) {
                 wrapped.push(marker);
             }
             let line = self.render_log_line(idx, time, &body);
-            wrapped.extend(line.wrap(self.fill_column));
+            wrapped.extend(line.wrap(wrap_width));
         }
         let had_history = !wrapped.is_empty();
         self.buffers[idx].buffer.load_scrollback(wrapped);
@@ -856,7 +860,7 @@ impl App {
             // Separate the preloaded history from anything that arrives next,
             // so it's clear where the cached history ends.
             let row = self.buffers[idx].buffer.last_row();
-            let marker = self.marker_line();
+            let marker = self.marker_line(idx);
             self.buffers[idx].buffer.insert_line(row, marker);
             self.buffers[idx].marker_row = Some(row);
             self.buffers[idx].first_unread = Some(row + 1);
@@ -981,7 +985,8 @@ impl App {
             }
         }
         self.last_push_row = self.buffers[buf].buffer.len().saturating_sub(1);
-        for wrapped in line.wrap(self.fill_column) {
+        let wrap_width = self.buffers[buf].wrap_width;
+        for wrapped in line.wrap(wrap_width) {
             self.buffers[buf].buffer.push_line(wrapped);
         }
         self.trim_scrollback(buf);
@@ -995,24 +1000,25 @@ impl App {
         let marker = match self.buffers[buf].last_month {
             None => None,
             Some(prev) if prev == month => None,
-            Some(_) => Some(self.date_marker_line(time)),
+            Some(_) => Some(self.date_marker_line(buf, time)),
         };
         self.buffers[buf].last_month = Some(month);
         marker
     }
 
     /// A `--- Apr 2026 ------` separator for the month containing `time`.
-    fn date_marker_line(&self, time: i64) -> Line {
+    fn date_marker_line(&self, buf: usize, time: i64) -> Line {
         let label = format_local(time, "%b %Y");
         let prefix = format!("--- {label} ");
-        let dashes = self
-            .fill_column
+        let dashes = self.buffers[buf]
+            .wrap_width
             .saturating_sub(prefix.chars().count())
             .max(1);
         Line::styled(
             format!("{prefix}{}", "-".repeat(dashes)),
             Style::fg(Color::DarkGray),
         )
+        .no_wrap()
     }
 
     fn trim_scrollback(&mut self, buf: usize) {
@@ -1084,17 +1090,18 @@ impl App {
 
     /// Insert a "read up to here" separator at `row` and record it.
     fn insert_marker(&mut self, buf: usize, row: usize) {
-        let marker = self.marker_line();
+        let marker = self.marker_line(buf);
         self.buffers[buf].buffer.insert_line(row, marker);
         self.buffers[buf].marker_row = Some(row);
         self.buffers[buf].first_unread = Some(row + 1);
     }
 
-    fn marker_line(&self) -> Line {
+    fn marker_line(&self, buf: usize) -> Line {
         Line::styled(
-            "-".repeat(self.fill_column.max(1)),
+            "-".repeat(self.buffers[buf].wrap_width.max(1)),
             Style::fg(Color::DarkGray),
         )
+        .no_wrap()
     }
 
     /// Remove a buffer's read-marker separator, if present.
@@ -1144,6 +1151,45 @@ impl App {
 
     pub(crate) fn set_show_window_numbers(&mut self, show: bool) {
         self.windows.set_show_numbers(show);
+    }
+
+    /// Reflow every buffer visible this frame to its narrowest pane width.
+    /// Buffers shown in more than one pane use the narrowest so no pane clips.
+    pub(crate) fn reflow_visible_buffers(&mut self, visible: &[(usize, usize)]) {
+        let mut widths: Vec<(usize, usize)> = Vec::new();
+        for &(buffer, width) in visible {
+            let width = width.max(1);
+            match widths.iter_mut().find(|(b, _)| *b == buffer) {
+                Some((_, existing)) => *existing = (*existing).min(width),
+                None => widths.push((buffer, width)),
+            }
+        }
+        for (buffer, width) in widths {
+            let wrap_width = self.wrap_width_for(width);
+            if self.buffers[buffer].wrap_width == wrap_width {
+                continue;
+            }
+            let map = self.buffers[buffer].buffer.rewrap_lines(wrap_width);
+            let last = self.buffers[buffer].buffer.last_row();
+            self.buffers[buffer].wrap_width = wrap_width;
+            if let Some(row) = self.buffers[buffer].first_unread {
+                self.buffers[buffer].first_unread = Some(map.get(row).min(last));
+            }
+            if let Some(row) = self.buffers[buffer].marker_row {
+                self.buffers[buffer].marker_row = Some(map.get(row).min(last));
+            }
+            self.buffers[buffer].buffer.set_width(width);
+            self.windows
+                .remap_buffer_views(buffer, &self.buffers[buffer].buffer, &map);
+        }
+    }
+
+    fn wrap_width_for(&self, cols: usize) -> usize {
+        if self.fill_column == 0 {
+            0
+        } else {
+            self.fill_column.min(cols.max(1))
+        }
     }
 
     pub(crate) fn prepare_active_view(&mut self, width: usize, height: usize) {
@@ -4907,6 +4953,7 @@ mod tests {
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
         let text = format!("<bob> {}", "word ".repeat(20).trim_end());
         app.fill_column = 20;
+        app.buffers[ch].wrap_width = 20;
         app.push_line(ch, Line::plain(text.clone()).indented(6));
         app.switch_to(ch);
         let last_message_row = app.current().buffer.last_row() - 1;
@@ -6152,6 +6199,95 @@ mod tests {
     }
 
     #[test]
+    fn visible_buffers_reflow_to_their_pane_widths() {
+        let mut app = app_without_servers();
+        app.fill_column = 80;
+        let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let b = app.new_buffer(0, "#b".to_string(), Kind::Channel);
+        let long = format!("{} TAILWORD", "word ".repeat(40).trim_end());
+        app.push_line(a, Line::plain(long.clone()));
+        app.push_line(b, Line::plain(long.clone()));
+        let wide_rows = app.buffers[a].buffer.len();
+
+        app.reflow_visible_buffers(&[(a, 20), (b, 40)]);
+        assert_eq!(app.buffers[a].wrap_width, 20);
+        assert_eq!(app.buffers[b].wrap_width, 40);
+        assert!(app.buffers[a].buffer.len() > wide_rows);
+        for row in 0..app.buffers[a].buffer.len() {
+            assert!(app.buffers[a].buffer.line(row).char_len() <= 20);
+        }
+        for row in 0..app.buffers[b].buffer.len() {
+            assert!(app.buffers[b].buffer.line(row).char_len() <= 40);
+        }
+        assert!(app.buffers[a]
+            .buffer
+            .line(0)
+            .logical_text()
+            .contains("TAILWORD"));
+
+        app.reflow_visible_buffers(&[(a, 80), (b, 80)]);
+        assert_eq!(app.buffers[a].buffer.len(), wide_rows);
+    }
+
+    #[test]
+    fn a_buffer_in_two_panes_uses_the_narrower_width() {
+        let mut app = app_without_servers();
+        app.fill_column = 80;
+        let ch = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        app.push_line(ch, Line::plain("word ".repeat(40).trim_end()));
+
+        app.reflow_visible_buffers(&[(ch, 90), (ch, 30)]);
+        assert_eq!(app.buffers[ch].wrap_width, 30);
+        for row in 0..app.buffers[ch].buffer.len() {
+            assert!(app.buffers[ch].buffer.line(row).char_len() <= 30);
+        }
+    }
+
+    #[test]
+    fn separators_do_not_wrap_when_the_pane_changes() {
+        let mut app = app_without_servers();
+        app.fill_column = 80;
+        let ch = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        app.reflow_visible_buffers(&[(ch, 40)]);
+        app.insert_marker(ch, 0);
+        assert_eq!(app.buffers[ch].buffer.line(0).char_len(), 40);
+
+        app.reflow_visible_buffers(&[(ch, 80)]);
+        assert_eq!(app.buffers[ch].buffer.line(0).char_len(), 40);
+        assert_eq!(app.buffers[ch].buffer.line(0).text(), "-".repeat(40));
+    }
+
+    #[test]
+    fn drawing_a_narrow_terminal_shows_the_end_of_a_long_message() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = app_without_servers();
+        app.fill_column = 80;
+        let ch = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.push_line(
+            ch,
+            Line::plain(format!("{} TAILWORD", "word ".repeat(40).trim_end())),
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        let painted: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(painted.contains("TAILWORD"));
+    }
+
+    #[test]
     fn history_capture_is_skipped_when_disabled() {
         let mut app = app_without_servers();
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
@@ -6400,6 +6536,7 @@ mod tests {
         let mut app = app_without_servers();
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
         app.fill_column = 20;
+        app.buffers[ch].wrap_width = 20;
         let before = app.buffers[ch].buffer.len();
         app.push_line(ch, Line::plain("x".repeat(100)));
         assert!(app.buffers[ch].buffer.len() > before + 1);
@@ -7611,6 +7748,7 @@ mod tests {
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
         app.switch_to(ch);
         app.fill_column = 40;
+        app.buffers[ch].wrap_width = 40;
         let prefix = "<nick> ";
         let long = format!("https://example.com/{}", "b".repeat(80));
         let line = Line::plain(format!("{prefix}{long}")).indented(prefix.chars().count());
@@ -7637,6 +7775,7 @@ mod tests {
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
         app.switch_to(ch);
         app.fill_column = 40;
+        app.buffers[ch].wrap_width = 40;
         let prefix = "<nick> ";
         let long = format!("https://example.com/{}", "b".repeat(80));
         let line = Line::plain(format!("{prefix}{long}")).indented(prefix.chars().count());
@@ -7672,6 +7811,7 @@ mod tests {
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
         app.switch_to(ch);
         app.fill_column = 40;
+        app.buffers[ch].wrap_width = 40;
         let prefix = "<nick> ";
         let long = format!("https://example.com/{}", "b".repeat(80));
         let line = Line::plain(format!("{prefix}{long}")).indented(prefix.chars().count());

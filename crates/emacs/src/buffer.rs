@@ -190,14 +190,17 @@ pub struct Line {
     /// URL pieces carried by this display row, when wrapping split a URL.
     /// Derived by `wrap`; not part of line equality.
     pub urls: Vec<UrlPiece>,
-    /// The original unwrapped text, shared by every display row produced by
+    /// Rule/separator lines (`--- ... ---`, read markers) stay on one display
+    /// row and are never softened into multiple rows.
+    pub no_wrap: bool,
+    /// The original unwrapped line, shared by every display row produced by
     /// `wrap`. Not part of line equality.
-    logical: Option<Arc<str>>,
+    logical: Option<Arc<Line>>,
 }
 
 impl PartialEq for Line {
     fn eq(&self, other: &Self) -> bool {
-        self.spans == other.spans && self.indent == other.indent
+        self.spans == other.spans && self.indent == other.indent && self.no_wrap == other.no_wrap
     }
 }
 
@@ -210,6 +213,7 @@ impl Line {
             indent: 0,
             time: None,
             urls: Vec::new(),
+            no_wrap: false,
             logical: None,
         }
     }
@@ -220,6 +224,7 @@ impl Line {
             indent: 0,
             time: None,
             urls: Vec::new(),
+            no_wrap: false,
             logical: None,
         }
     }
@@ -230,6 +235,7 @@ impl Line {
             indent: 0,
             time: None,
             urls: Vec::new(),
+            no_wrap: false,
             logical: None,
         }
     }
@@ -237,6 +243,12 @@ impl Line {
     /// Set the continuation indent used when wrapping.
     pub fn indented(mut self, indent: usize) -> Self {
         self.indent = indent;
+        self
+    }
+
+    /// Mark this as a separator/rule line that must never wrap.
+    pub fn no_wrap(mut self) -> Self {
+        self.no_wrap = true;
         self
     }
 
@@ -251,7 +263,7 @@ impl Line {
     /// The line's text before it was wrapped for display.
     pub fn logical_text(&self) -> String {
         match &self.logical {
-            Some(text) => text.to_string(),
+            Some(line) => line.text(),
             None => self.text(),
         }
     }
@@ -307,7 +319,7 @@ impl Line {
     /// across rows at exact width; every row keeps the full URL in `urls`, so
     /// it can still be opened as one link.
     pub fn wrap(&self, width: usize) -> Vec<Line> {
-        if width == 0 {
+        if width == 0 || self.no_wrap {
             return vec![self.clone()];
         }
         let cells: Vec<(char, Style)> = self
@@ -319,7 +331,14 @@ impl Line {
             return vec![self.clone()];
         }
 
-        let logical: Arc<str> = Arc::from(self.text());
+        let logical: Arc<Line> = Arc::new(Line {
+            spans: self.spans.clone(),
+            indent: self.indent,
+            time: self.time,
+            urls: Vec::new(),
+            no_wrap: false,
+            logical: None,
+        });
         let indent = self.indent.min(width.saturating_sub(1));
         let mut chunks: Vec<Chunk> = Vec::new();
         let mut start = 0;
@@ -449,6 +468,22 @@ impl<'a> Chunk<'a> {
             cells,
             urls: Vec::new(),
         }
+    }
+}
+
+/// Maps every row before a rewrap to the row that now holds the same chunk.
+/// Rows past the end map to the last row.
+#[derive(Debug, Clone, Default)]
+pub struct RowMap {
+    rows: Vec<usize>,
+}
+
+impl RowMap {
+    pub fn get(&self, row: usize) -> usize {
+        self.rows
+            .get(row)
+            .copied()
+            .unwrap_or_else(|| self.rows.last().copied().unwrap_or(0))
     }
 }
 
@@ -740,6 +775,75 @@ impl Buffer {
         self.scroll_sub = self
             .scroll_sub
             .min(self.line_rows(self.scroll).saturating_sub(1));
+    }
+
+    /// Re-wrap every stored scrollback row to `width`, joining rows that came
+    /// from the same source line. Prompt rows are left untouched, as are
+    /// separator/rule lines. Returns the old-row to new-row mapping.
+    pub fn rewrap_lines(&mut self, width: usize) -> RowMap {
+        let old = std::mem::take(&mut self.lines);
+        let old_len = old.len();
+        if old_len == 0 {
+            self.lines.push(Line::plain(""));
+            return RowMap::default();
+        }
+        let prompt_at = if self.is_irc() { old_len - 1 } else { old_len };
+        let mut new_lines: Vec<Line> = Vec::with_capacity(old_len);
+        let mut map = vec![0usize; old_len];
+        let mut i = 0;
+        while i < prompt_at {
+            let group_start = i;
+            let source = old[i].logical.clone();
+            let group_end = match &source {
+                Some(source) => {
+                    let mut j = i + 1;
+                    while j < prompt_at
+                        && old[j]
+                            .logical
+                            .as_ref()
+                            .is_some_and(|other| Arc::ptr_eq(source, other))
+                    {
+                        j += 1;
+                    }
+                    j
+                }
+                None => i + 1,
+            };
+            let logical = match &source {
+                Some(source) => (**source).clone(),
+                None => old[i].clone(),
+            };
+            let rows = logical.wrap(width);
+            let base = new_lines.len();
+            let last = rows.len().saturating_sub(1);
+            for (offset, slot) in map[group_start..group_end].iter_mut().enumerate() {
+                *slot = base + offset.min(last);
+            }
+            new_lines.extend(rows);
+            i = group_end;
+        }
+        for k in prompt_at..old_len {
+            map[k] = new_lines.len();
+            new_lines.push(old[k].clone());
+        }
+        self.lines = new_lines;
+
+        let old_last = old_len - 1;
+        self.point.row = map[self.point.row.min(old_last)];
+        self.point.col = self.clamp_col(self.point.row, self.point.col);
+        if let Some(mark) = self.mark {
+            let row = map[mark.row.min(old_last)];
+            self.mark = Some(Pos::new(row, self.clamp_col(row, mark.col)));
+        }
+        for i in 0..self.mark_ring.len() {
+            let mark = self.mark_ring[i];
+            let row = map[mark.row.min(old_last)];
+            self.mark_ring[i] = Pos::new(row, self.clamp_col(row, mark.col));
+        }
+        self.scroll = map[self.scroll.min(old_last)];
+        self.scroll_sub = 0;
+        self.clamp_view();
+        RowMap { rows: map }
     }
 
     /// Set the top of the view to wrapped row `sub` of `line`.
@@ -2648,6 +2752,13 @@ mod tests {
     }
 
     #[test]
+    fn separator_lines_never_wrap() {
+        let line = Line::plain("a".repeat(80)).no_wrap();
+        assert_eq!(line.wrap(20).len(), 1);
+        assert_eq!(line.wrap(20)[0].char_len(), 80);
+    }
+
+    #[test]
     fn wraps_long_line_at_width() {
         let line = Line::plain("a".repeat(80)).indented(4);
         let wrapped = line.wrap(40);
@@ -2809,6 +2920,61 @@ mod visual_tests {
     fn text_buffer(content: &str) -> Buffer {
         let lines = content.split('\n').map(Line::plain).collect();
         Buffer::read_only_from(lines)
+    }
+
+    #[test]
+    fn rewrap_joins_and_splits_rows_from_the_same_line() {
+        let text = "word ".repeat(10).trim_end().to_string();
+        let line = Line::plain(text.clone()).indented(6);
+        let mut b = Buffer::read_only_from(line.wrap(20));
+        assert!(b.len() > 1);
+
+        let map = b.rewrap_lines(80);
+        assert_eq!(b.len(), 1);
+        assert_eq!(map.get(0), 0);
+        assert_eq!(b.line(0).logical_text(), text);
+
+        b.rewrap_lines(20);
+        assert!(b.len() > 1);
+        for row in 0..b.len() {
+            assert!(b.line(row).char_len() <= 20);
+            assert_eq!(b.line(row).logical_text(), text);
+        }
+    }
+
+    #[test]
+    fn rewrap_remaps_point_and_mark() {
+        let text = "word ".repeat(10).trim_end().to_string();
+        let line = Line::plain(text.clone());
+        let mut b = Buffer::read_only_from(line.wrap(20));
+        b.set_read_only(false);
+        b.set_point(Pos::new(2, 3));
+        b.set_mark();
+        b.set_point(Pos::new(1, 2));
+
+        b.rewrap_lines(80);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.point().row, 0);
+        assert!(b.point().col <= b.line(0).char_len());
+        // The mark followed the same content into the joined row.
+        assert!(b.exchange_point_and_mark());
+        assert_eq!(b.point().row, 0);
+        assert!(b.point().col <= b.line(0).char_len());
+    }
+
+    #[test]
+    fn rewrap_leaves_the_prompt_and_separators_alone() {
+        let long = Line::plain("word ".repeat(10).trim_end().to_string()).indented(2);
+        let mut b = Buffer::with_prompt("> ");
+        for row in long.wrap(20) {
+            b.push_line(row);
+        }
+        b.push_line(Line::styled("-".repeat(80), Style::default()).no_wrap());
+
+        b.rewrap_lines(40);
+        assert_eq!(b.line(b.last_row()).text(), "> ");
+        let separator = (0..b.len()).find(|&row| b.line(row).text() == "-".repeat(80));
+        assert!(separator.is_some(), "separator stayed on one row");
     }
 
     #[test]

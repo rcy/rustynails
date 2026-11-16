@@ -23,6 +23,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
             .map(|(id, buffer_area, _)| (*id, *buffer_area))
             .collect(),
     );
+    let visible: Vec<(usize, usize)> = panes
+        .iter()
+        .filter_map(|(id, buffer_area, _)| {
+            app.window(*id)
+                .map(|window| (window.buffer, buffer_area.width as usize))
+        })
+        .collect();
+    app.reflow_visible_buffers(&visible);
     let active_id = app.active_window_id();
     let active_area = panes
         .iter()

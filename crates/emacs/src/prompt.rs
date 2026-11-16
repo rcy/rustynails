@@ -9,6 +9,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::{self, Action};
 use crate::state::LastCommand;
 
+/// How many completion candidates the minibuffer shows at once.
+pub const PROMPT_CANDIDATE_ROWS: usize = 5;
+
 /// The program-side hooks needed to route keys through an active prompt.
 pub trait PromptHost {
     /// Consume the quoted-insert flag, if set.
@@ -399,6 +402,27 @@ impl<K> PromptEdit<K> {
         self.last_yank = None;
         self.cx = false;
     }
+}
+
+/// Trim a completion list to the visible rows around `selected`, keeping the
+/// highlight centered until it reaches either end of the list. The returned
+/// selection is an index into the trimmed list; `usize::MAX` means none.
+pub fn visible_candidates(candidates: Vec<String>, selected: usize) -> (Vec<String>, usize) {
+    if candidates.len() <= PROMPT_CANDIDATE_ROWS {
+        return (candidates, selected);
+    }
+    let index = (selected != usize::MAX && selected < candidates.len()).then_some(selected);
+    let offset = index
+        .map(|i| {
+            i.saturating_sub(PROMPT_CANDIDATE_ROWS / 2)
+                .min(candidates.len() - PROMPT_CANDIDATE_ROWS)
+        })
+        .unwrap_or(0);
+    let selected = index.map(|i| i - offset).unwrap_or(usize::MAX);
+    (
+        candidates[offset..offset + PROMPT_CANDIDATE_ROWS].to_vec(),
+        selected,
+    )
 }
 
 /// Format an active prompt as `(prompt line, cursor column, candidates,
@@ -834,5 +858,26 @@ mod tests {
         insert(&mut input, &mut cursor, &mut mark, "hello world");
         assert!(transpose_words(&mut input, &mut cursor));
         assert_eq!(input, "world hello");
+    }
+
+    #[test]
+    fn visible_candidates_centers_and_clamps_the_selection() {
+        let all: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+
+        let (shown, selected) = visible_candidates(all.clone(), 0);
+        assert_eq!(shown, all[0..PROMPT_CANDIDATE_ROWS]);
+        assert_eq!(selected, 0);
+
+        let (shown, selected) = visible_candidates(all.clone(), 6);
+        assert_eq!(shown, all[4..9]);
+        assert_eq!(selected, 2);
+
+        let (shown, selected) = visible_candidates(all.clone(), 11);
+        assert_eq!(shown, all[7..12]);
+        assert_eq!(selected, 4);
+
+        let (shown, selected) = visible_candidates(all, usize::MAX);
+        assert_eq!(shown.len(), PROMPT_CANDIDATE_ROWS);
+        assert_eq!(selected, usize::MAX);
     }
 }

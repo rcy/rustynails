@@ -26,6 +26,7 @@ use emacs::buffer::{Buffer, Color, Line, Pos, Style};
 use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::kill::{KillOutcome, KillState};
+use emacs::prompt::{visible_candidates, PROMPT_CANDIDATE_ROWS};
 use emacs::search::{Search, SearchDirection};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
@@ -560,9 +561,6 @@ const SHELL_FOREGROUND_WAIT: Duration = Duration::from_secs(30);
 
 /// How often the event loop checks on a running shell command.
 const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// How many completion candidates the minibuffer shows at once.
-const PROMPT_CANDIDATE_ROWS: usize = 5;
 
 /// Top-level application.
 pub struct App {
@@ -5709,27 +5707,6 @@ fn select_move(selected: Option<usize>, count: usize, delta: isize) -> Option<us
         Some(s) => (s as isize + delta).clamp(0, last as isize) as usize,
     };
     Some(next)
-}
-
-/// Trim a completion list to the visible rows around `selected`, keeping the
-/// highlight centered until it reaches either end of the list. The returned
-/// selection is an index into the trimmed list; `usize::MAX` means none.
-fn visible_candidates(candidates: Vec<String>, selected: usize) -> (Vec<String>, usize) {
-    if candidates.len() <= PROMPT_CANDIDATE_ROWS {
-        return (candidates, selected);
-    }
-    let index = (selected != usize::MAX && selected < candidates.len()).then_some(selected);
-    let offset = index
-        .map(|i| {
-            i.saturating_sub(PROMPT_CANDIDATE_ROWS / 2)
-                .min(candidates.len() - PROMPT_CANDIDATE_ROWS)
-        })
-        .unwrap_or(0);
-    let selected = index.map(|i| i - offset).unwrap_or(usize::MAX);
-    (
-        candidates[offset..offset + PROMPT_CANDIDATE_ROWS].to_vec(),
-        selected,
-    )
 }
 
 /// Whether `key` is a motion command that should leave isearch and run.

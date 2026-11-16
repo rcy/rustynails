@@ -498,6 +498,9 @@ const PASTE_LATCH: Duration = Duration::from_millis(30);
 /// Emacs's `echo-keystrokes` (default one second).
 const PREFIX_ECHO_DELAY: Duration = Duration::from_secs(1);
 
+/// How many matching URLs the browse prompt offers at once.
+const URL_CANDIDATE_LIMIT: usize = 20;
+
 const COMMANDS: &[&str] = &[
     "/msg",
     "/query",
@@ -2022,18 +2025,19 @@ impl App {
         self.buffer_urls()
             .into_iter()
             .filter(|u| needle.is_empty() || u.to_lowercase().contains(&needle))
-            .take(5)
+            .take(URL_CANDIDATE_LIMIT)
             .collect()
     }
 
     fn buffer_urls(&self) -> Vec<String> {
         let buf = &self.current().buffer;
-        let mut urls: Vec<String> = Vec::new();
+        // (row, column, url) for every occurrence in the buffer, newest last.
+        let mut found: Vec<(usize, usize, String)> = Vec::new();
         for row in 0..buf.len() {
             let line = buf.line(row);
             for piece in &line.urls {
-                if !urls.contains(&piece.url) {
-                    urls.push(piece.url.clone());
+                if piece.first {
+                    found.push((row, piece.start, piece.url.clone()));
                 }
             }
             let chars: Vec<char> = line.text().chars().collect();
@@ -2054,13 +2058,21 @@ impl App {
                 }
                 let token: String = chars[start..idx].iter().collect();
                 if let Some(url) = extract_url(&token) {
-                    if !urls.contains(&url) {
-                        urls.push(url);
-                    }
+                    let byte = token.find(&url).unwrap_or(0);
+                    let col = start + token[..byte].chars().count();
+                    found.push((row, col, url));
                 }
             }
         }
-        urls.reverse();
+        // Most recent occurrence first; a repeated URL appears only once, at
+        // the position of its latest occurrence.
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut urls: Vec<String> = Vec::new();
+        for (_, _, url) in found {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
         urls
     }
 
@@ -2513,7 +2525,10 @@ impl App {
             }
         };
         let selected = edit.selected_index(candidates.len());
-        Some(emacs::prompt::view(&prefix, edit, candidates, selected))
+        let (prompt, cursor, candidates, selected) =
+            emacs::prompt::view(&prefix, edit, candidates, selected);
+        let (candidates, selected) = emacs::prompt::visible_candidates(candidates, selected);
+        Some((prompt, cursor, candidates, selected))
     }
 
     /// Height of the minibuffer area, expanded to show prompt candidates.
@@ -2524,9 +2539,9 @@ impl App {
     /// prompt closes.
     pub fn minibuffer_height(&mut self) -> u16 {
         let desired = if let Some((_, _, candidates, _)) = self.prompt_view() {
-            (1 + candidates.len().min(5)) as u16
+            (1 + candidates.len().min(emacs::prompt::PROMPT_CANDIDATE_ROWS)) as u16
         } else if let Some(candidates) = &self.completions {
-            (1 + candidates.len().min(5)) as u16
+            (1 + candidates.len().min(emacs::prompt::PROMPT_CANDIDATE_ROWS)) as u16
         } else {
             1
         };
@@ -7546,6 +7561,108 @@ mod tests {
 
         app.start_browse_url();
         assert_eq!(app.url_candidates(""), vec![long]);
+    }
+
+    #[test]
+    fn browse_url_orders_by_most_recent_occurrence() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        for text in [
+            "https://a.example",
+            "https://b.example",
+            "https://a.example",
+        ] {
+            app.push_line(ch, Line::plain(text));
+        }
+        assert_eq!(
+            app.url_candidates(""),
+            vec!["https://a.example", "https://b.example"]
+        );
+    }
+
+    #[test]
+    fn browse_url_orders_urls_within_a_line_rightmost_first() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.push_line(ch, Line::plain("https://a.example https://b.example"));
+        assert_eq!(
+            app.url_candidates(""),
+            vec!["https://b.example", "https://a.example"]
+        );
+    }
+
+    #[test]
+    fn browse_url_includes_a_328_channel_url() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        let url = "https://example.com/channel";
+        app.handle_event(
+            0,
+            Event::ServerText {
+                command: "328".to_string(),
+                target: Some("#c".to_string()),
+                text: format!("#c {url}"),
+            },
+        );
+        assert_eq!(app.url_candidates(""), vec![url]);
+    }
+
+    #[test]
+    fn browse_url_lists_a_repeated_url_at_its_latest_position() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        let url = "https://example.com/channel";
+        app.push_line(ch, Line::plain(format!("old {url}")));
+        app.push_line(ch, Line::plain("https://other.example"));
+        app.handle_event(
+            0,
+            Event::ServerText {
+                command: "328".to_string(),
+                target: Some("#c".to_string()),
+                text: format!("#c {url}"),
+            },
+        );
+        assert_eq!(app.url_candidates(""), vec![url, "https://other.example"]);
+    }
+
+    #[test]
+    fn browse_url_caps_the_candidate_list() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        for i in 0..25 {
+            app.push_line(ch, Line::plain(format!("https://example.com/{i}")));
+        }
+        let urls = app.url_candidates("");
+        assert_eq!(urls.len(), URL_CANDIDATE_LIMIT);
+        assert_eq!(urls[0], "https://example.com/24");
+        assert_eq!(urls[URL_CANDIDATE_LIMIT - 1], "https://example.com/5");
+    }
+
+    #[test]
+    fn browse_url_prompt_scrolls_to_keep_the_selection_visible() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        for i in 0..20 {
+            app.push_line(ch, Line::plain(format!("https://example.com/{i}")));
+        }
+        app.start_browse_url();
+        app.prompt.as_mut().unwrap().selected = Some(10);
+        let (_, _, candidates, selected) = app.prompt_view().unwrap();
+        assert_eq!(candidates.len(), emacs::prompt::PROMPT_CANDIDATE_ROWS);
+        assert_eq!(selected, 2);
+        assert_eq!(candidates[selected], "https://example.com/9");
+
+        app.prompt.as_mut().unwrap().selected = Some(19);
+        let (_, _, candidates, selected) = app.prompt_view().unwrap();
+        assert_eq!(candidates.len(), emacs::prompt::PROMPT_CANDIDATE_ROWS);
+        assert_eq!(selected, emacs::prompt::PROMPT_CANDIDATE_ROWS - 1);
+        assert_eq!(candidates[selected], "https://example.com/0");
     }
 
     #[test]

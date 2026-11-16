@@ -6,6 +6,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Viewport};
+use emacs::buffer::Style;
 use emacs::ui::*;
 use emacs::window::{SplitAxis, WindowView};
 
@@ -60,10 +61,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
         if active {
             viewport = pane_viewport;
         }
-        let minor = if active && app.buffers[window.buffer].ignore_activity {
-            " Ignore"
+        let minor = if let Some(detail) = app.spell_mode_line(window.buffer) {
+            detail
+        } else if active && app.buffers[window.buffer].ignore_activity {
+            " Ignore".to_string()
         } else {
-            ""
+            String::new()
         };
         let entries = if active {
             app.activity_entries()
@@ -78,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
                 name: &app.mode_line_name_for(window.buffer),
                 mode: &app.mode_line_mode_for(window.buffer),
                 line: view.point.row + 1,
-                minor,
+                minor: &minor,
                 active,
             },
             |spans, base| {
@@ -168,6 +171,11 @@ fn draw_buffer(
             app.theme.lazy_highlight,
             app.theme.isearch,
         );
+        apply_spell_highlight(
+            &mut cells,
+            app.spell_highlight(buf_idx, prompt_row),
+            app.theme.isearch,
+        );
         let (chunk, col) = wrap_position(cursor_point.col, width);
         (wrap_cells(&cells, width), chunk, col)
     } else {
@@ -255,6 +263,11 @@ fn draw_buffer(
             app.theme.lazy_highlight,
             app.theme.isearch,
         );
+        apply_spell_highlight(
+            &mut cells,
+            app.spell_highlight(buf_idx, row),
+            app.theme.isearch,
+        );
         for (hover_row, start, end) in &hover_ranges {
             if *hover_row == row {
                 let end = (*end).min(cells.len());
@@ -277,6 +290,15 @@ fn draw_buffer(
         top,
         prompt_row: scrollback_end,
     })
+}
+
+fn apply_spell_highlight(cells: &mut [(char, Style)], range: Option<(usize, usize)>, style: Style) {
+    let Some((start, end)) = range else {
+        return;
+    };
+    for cell in cells.iter_mut().take(end).skip(start) {
+        cell.1 = style;
+    }
 }
 
 #[cfg(test)]

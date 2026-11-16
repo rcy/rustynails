@@ -6,6 +6,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Prompt, SplitAxis, WindowView};
+use emacs::buffer::Style;
 use emacs::ui::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -48,6 +49,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             window.view
         };
         draw_buffer(frame, app, window.buffer, buffer_area, view, active);
+        let minor = app.spell_mode_line(window.buffer).unwrap_or_default();
         draw_mode_line(
             frame,
             mode_area,
@@ -56,7 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 name: &app.mode_line_name_for(window.buffer),
                 mode: &app.mode_line_mode_for(window.buffer),
                 line: view.point.row + 1,
-                minor: "",
+                minor: &minor,
                 active,
             },
             |_, _| {},
@@ -139,6 +141,7 @@ fn draw_buffer(
             app.theme.lazy_highlight,
             app.theme.isearch,
         );
+        apply_spell_highlight(&mut cells, app.spell_highlight(idx, row), app.theme.isearch);
         apply_background(&mut cells, row, &hex_highlights, app.theme.hex_highlight);
         if active && row == cursor_point.row && matches!(app.prompt, Prompt::None) {
             place_cursor(&mut cells, cursor_point.col, app.cursor_style);
@@ -161,6 +164,15 @@ fn draw_buffer(
     }
 
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
+}
+
+fn apply_spell_highlight(cells: &mut [(char, Style)], range: Option<(usize, usize)>, style: Style) {
+    let Some((start, end)) = range else {
+        return;
+    };
+    for cell in cells.iter_mut().take(end).skip(start) {
+        cell.1 = style;
+    }
 }
 
 #[cfg(test)]

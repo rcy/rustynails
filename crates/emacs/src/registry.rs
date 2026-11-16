@@ -133,12 +133,26 @@ pub fn buffer_candidates<T: Named + VisitOrder>(
     input: &str,
     limit: usize,
 ) -> Vec<usize> {
+    buffer_candidates_where(entries, current, include_current, input, limit, |_| true)
+}
+
+/// Like [`buffer_candidates`], but only considers indices accepted by
+/// `visible`.
+pub fn buffer_candidates_where<T: Named + VisitOrder>(
+    entries: &[T],
+    current: usize,
+    include_current: bool,
+    input: &str,
+    limit: usize,
+    visible: impl Fn(usize) -> bool,
+) -> Vec<usize> {
     let needle = input.to_lowercase();
     let mut candidates: Vec<usize> = entries
         .iter()
         .enumerate()
         .filter(|(i, entry)| {
-            (include_current || *i != current)
+            visible(*i)
+                && (include_current || *i != current)
                 && (needle.is_empty() || entry.name().to_lowercase().contains(&needle))
         })
         .map(|(i, _)| i)

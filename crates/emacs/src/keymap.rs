@@ -27,6 +27,7 @@ pub enum Action {
     TransposeWords,
     DabbrevExpand,
     DabbrevComplete,
+    SpellWord,
     BeginningOfBuffer,
     EndOfBuffer,
     PageUp,
@@ -112,6 +113,7 @@ pub fn translate(key: KeyEvent) -> Action {
             't' | 'T' => TransposeWords,
             'd' | 'D' => KillWord,
             '/' => DabbrevExpand,
+            '$' => SpellWord,
             'v' | 'V' => PageUp,
             '<' => BeginningOfBuffer,
             '>' => EndOfBuffer,
@@ -296,6 +298,14 @@ mod tests {
         assert_eq!(
             translate(key(KeyCode::Char('c'), KeyModifiers::ALT)),
             Action::CapitalizeWord
+        );
+    }
+
+    #[test]
+    fn meta_dollar_spells_word() {
+        assert_eq!(
+            translate(key(KeyCode::Char('$'), KeyModifiers::ALT)),
+            Action::SpellWord
         );
     }
 

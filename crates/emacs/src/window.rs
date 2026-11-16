@@ -380,6 +380,73 @@ impl WindowSet {
         Ok(new_id)
     }
 
+    /// Insert an inactive window above the active window and keep the active
+    /// window selected. `rows` is the active pane's total height including its
+    /// mode line; `first_rows` is the new pane's total height including its
+    /// mode line.
+    pub fn insert_above(
+        &mut self,
+        buffer: usize,
+        view: WindowView,
+        rows: usize,
+        first_rows: usize,
+        current: usize,
+        current_view: WindowView,
+    ) -> Result<WindowId, &'static str> {
+        let used = first_rows.max(2);
+        if rows <= used + 2 {
+            return Err("Window too small for spell choices");
+        }
+        self.save_active_view(current, current_view);
+        let old = self.active;
+        let new_id = self.next_id;
+        self.next_id += 1;
+        self.windows.push(Window {
+            id: new_id,
+            buffer,
+            view,
+            prev_buffers: Vec::new(),
+        });
+        let rest = rows - used;
+        if !split_leaf_first(
+            &mut self.tree,
+            old,
+            SplitAxis::Below,
+            new_id,
+            used as u16,
+            rest as u16,
+        ) {
+            self.windows.pop();
+            return Err("Window too small for spell choices");
+        }
+        Ok(new_id)
+    }
+
+    /// Remove a non-active window and collapse its parent split.
+    pub fn remove_window(&mut self, id: WindowId) -> bool {
+        if id == self.active || self.windows.len() <= 1 {
+            return false;
+        }
+        let old_tree = self.tree.clone();
+        match remove_leaf(old_tree, id) {
+            Some(tree) => {
+                self.tree = tree;
+                self.windows.retain(|window| window.id != id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Resize a window's parent split. The target must be the first child.
+    pub fn resize_window(&mut self, id: WindowId, rows: usize, first_rows: usize) -> bool {
+        let used = first_rows.max(2);
+        if rows <= used + 2 {
+            return false;
+        }
+        resize_leaf_split(&mut self.tree, id, used as u16, (rows - used) as u16)
+    }
+
     /// Delete the active window, returning the newly active buffer and view.
     pub fn delete_active(&mut self) -> Option<(usize, WindowView)> {
         if self.windows.len() <= 1 {
@@ -695,6 +762,62 @@ pub fn split_leaf(
     }
 }
 
+/// Split the leaf `target` in two, adding `new_id` as the first window.
+pub fn split_leaf_first(
+    tree: &mut WindowTree,
+    target: WindowId,
+    axis: SplitAxis,
+    new_id: WindowId,
+    first_weight: u16,
+    second_weight: u16,
+) -> bool {
+    match tree {
+        WindowTree::Leaf(id) if *id == target => {
+            *tree = WindowTree::Split {
+                axis,
+                first_weight,
+                second_weight,
+                first: Box::new(WindowTree::Leaf(new_id)),
+                second: Box::new(WindowTree::Leaf(*id)),
+            };
+            true
+        }
+        WindowTree::Leaf(_) => false,
+        WindowTree::Split { first, second, .. } => {
+            split_leaf_first(first, target, axis, new_id, first_weight, second_weight)
+                || split_leaf_first(second, target, axis, new_id, first_weight, second_weight)
+        }
+    }
+}
+
+/// Resize the split that directly contains `target`, when `target` is its
+/// first child.
+pub fn resize_leaf_split(
+    tree: &mut WindowTree,
+    target: WindowId,
+    first_weight: u16,
+    second_weight: u16,
+) -> bool {
+    match tree {
+        WindowTree::Leaf(_) => false,
+        WindowTree::Split {
+            first_weight: current_first,
+            second_weight: current_second,
+            first,
+            second,
+            ..
+        } => {
+            if matches!(first.as_ref(), WindowTree::Leaf(id) if *id == target) {
+                *current_first = first_weight;
+                *current_second = second_weight;
+                return true;
+            }
+            resize_leaf_split(first, target, first_weight, second_weight)
+                || resize_leaf_split(second, target, first_weight, second_weight)
+        }
+    }
+}
+
 /// Resize the split at `path` to the given weights.
 pub fn resize_split(
     tree: &mut WindowTree,
@@ -804,6 +927,29 @@ mod tests {
         assert!(view.point.col <= source.line(0).char_len());
         assert_eq!(view.scroll, 0);
         assert_eq!(view.scroll_sub, 0);
+    }
+
+    #[test]
+    fn insert_above_keeps_the_source_active_and_removes_cleanly() {
+        let mut set = WindowSet::new(0, view(0));
+        let source = set.active_id();
+        let choices = set.insert_above(1, view(0), 21, 3, 0, view(0)).unwrap();
+        assert_eq!(set.ids(), vec![choices, source]);
+        assert_eq!(set.active_id(), source);
+        assert!(set.resize_window(choices, 21, 5));
+        assert!(set.remove_window(choices));
+        assert_eq!(set.ids(), vec![source]);
+        assert_eq!(set.active_id(), source);
+    }
+
+    #[test]
+    fn insert_above_rejects_a_window_that_is_too_short() {
+        let mut set = WindowSet::new(0, view(0));
+        assert_eq!(
+            set.insert_above(1, view(0), 5, 3, 0, view(0)),
+            Err("Window too small for spell choices")
+        );
+        assert_eq!(set.len(), 1);
     }
 
     #[test]

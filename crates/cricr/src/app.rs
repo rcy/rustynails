@@ -24,6 +24,7 @@ use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::kill::{KillOutcome, KillState};
 use emacs::search::{Search, SearchDirection};
+use emacs::spell::{Checker, SpellSession};
 use emacs::state::{Dabbrev, LastCommand};
 use emacs::theme::Theme;
 use emacs::window::{
@@ -41,6 +42,8 @@ pub enum Kind {
     Scratch,
     /// The `*Help*` buffer (also a free text buffer, but killable).
     Help,
+    /// The temporary `*Choices*` buffer used by `M-$`.
+    Choices,
 }
 
 /// What an active minibuffer prompt is asking for.
@@ -57,6 +60,8 @@ pub enum CricrPromptKind {
     },
     /// Kill (and part from) a buffer chosen from a list (`C-x k`).
     KillBuffer,
+    /// Type a replacement for the active `M-$` session.
+    SpellReplace,
 }
 
 /// The active minibuffer prompt, if any.
@@ -228,6 +233,7 @@ impl emacs::registry::BufferHost for App {
         match kind {
             Kind::Server => return Err("Cannot kill a server buffer".to_string()),
             Kind::Scratch => return Err("Cannot kill *scratch*".to_string()),
+            Kind::Choices => return Err("Cannot kill *Choices*".to_string()),
             Kind::Channel => {
                 self.send(
                     server,
@@ -328,6 +334,7 @@ impl emacs::prompt::PromptHost for App {
             CricrPromptKind::BrowseUrl => self.url_candidates(&edit.input).len(),
             CricrPromptKind::KillBuffer => self.kill_candidates(&edit.input).len(),
             CricrPromptKind::Topic { .. } => 0,
+            CricrPromptKind::SpellReplace => 0,
         }
     }
 
@@ -341,7 +348,9 @@ impl emacs::prompt::PromptHost for App {
 
     fn prompt_abort(&mut self) {
         App::cancel_prompt(self);
-        self.message = Some("Quit".to_string());
+        if self.spell_session.is_none() {
+            self.message = Some("Quit".to_string());
+        }
     }
 
     fn prompt_commit(&mut self) {
@@ -582,6 +591,14 @@ pub struct App {
     pub cursor_style: Style,
     pub should_quit: bool,
     pub prompt: Prompt,
+    /// The embedded dictionary, loaded on first use.
+    spell: Option<Checker>,
+    /// The active `M-$` session, if any.
+    pub spell_session: Option<SpellSession>,
+    /// The temporary `*Choices*` window, if one is showing.
+    spell_window: Option<WindowId>,
+    /// Height available to the source and choices windows together.
+    spell_total_rows: usize,
     /// Height of the minibuffer during the current prompt, never shrinking as
     /// the candidate list narrows (extra rows are padded with blank lines).
     minibuffer_rows: u16,
@@ -651,6 +668,10 @@ impl App {
             cursor_style,
             should_quit: false,
             prompt: None,
+            spell: None,
+            spell_session: None,
+            spell_window: None,
+            spell_total_rows: 0,
             minibuffer_rows: 1,
             previous: 0,
             activity_seq: 0,
@@ -789,7 +810,7 @@ impl App {
     }
 
     fn new_buffer(&mut self, server: usize, target: String, kind: Kind) -> usize {
-        let mut buffer = if matches!(kind, Kind::Scratch | Kind::Help) {
+        let mut buffer = if matches!(kind, Kind::Scratch | Kind::Help | Kind::Choices) {
             Buffer::text()
         } else {
             Buffer::with_prompt("> ")
@@ -1041,8 +1062,10 @@ impl App {
     fn bump_activity(&mut self, buf: usize, mentioned: bool) {
         let current = buf == self.current;
         let idle = self.buffers[buf].last_activity_at.elapsed() >= self.idle_mark;
-        let ignored = matches!(self.buffers[buf].kind, Kind::Scratch | Kind::Help)
-            || self.buffers[buf].ignore_activity;
+        let ignored = matches!(
+            self.buffers[buf].kind,
+            Kind::Scratch | Kind::Help | Kind::Choices
+        ) || self.buffers[buf].ignore_activity;
         // Activity in another buffer always counts as unread. Activity in the
         // buffer we are already viewing only counts after a quiet spell, so
         // returning to the terminal shows where output resumed (no mode-line
@@ -1502,6 +1525,7 @@ impl App {
         match chan.kind {
             Kind::Scratch => "Fundamental".to_string(),
             Kind::Help => "Help".to_string(),
+            Kind::Choices => "Choices".to_string(),
             _ => self.server_name(chan.server),
         }
     }
@@ -1710,6 +1734,10 @@ impl App {
         self.set_show_window_numbers(false);
         if self.prompt.is_some() {
             self.handle_prompt_key(key);
+            return;
+        }
+        if self.spell_session.is_some() {
+            self.handle_spell_key(key);
             return;
         }
         if self.search.active {
@@ -2076,7 +2104,14 @@ impl App {
     /// Buffers matching `input` (case-insensitive substring), most recently
     /// visited first. `include_current` keeps the current buffer in the list.
     fn buffer_candidates(&self, input: &str, include_current: bool) -> Vec<usize> {
-        emacs::registry::buffer_candidates(&self.buffers, self.current, include_current, input, 5)
+        emacs::registry::buffer_candidates_where(
+            &self.buffers,
+            self.current,
+            include_current,
+            input,
+            5,
+            |i| self.buffers[i].kind != Kind::Choices,
+        )
     }
 
     /// Buffers matching `input`, excluding the current one (for switching).
@@ -2388,7 +2423,10 @@ impl App {
 
     fn cancel_prompt(&mut self) {
         self.prompt = None;
-        self.message = None;
+        self.message = self
+            .spell_session
+            .as_ref()
+            .map(|_| emacs::spell::INSTRUCTIONS.to_string());
     }
 
     fn prompt_complete(&mut self) {
@@ -2408,6 +2446,7 @@ impl App {
                 .map(|i| self.buffers[i].target.clone())
                 .collect::<Vec<_>>(),
             CricrPromptKind::Topic { .. } => return,
+            CricrPromptKind::SpellReplace => return,
         };
         if candidates.is_empty() {
             return;
@@ -2482,6 +2521,7 @@ impl App {
                     self.message = Some(format!("No such buffer: {}", edit.input.trim()));
                 }
             }
+            CricrPromptKind::SpellReplace => self.finish_spell_replace(&edit.input),
             CricrPromptKind::Topic { default } => {
                 let (server, kind, target) = {
                     let c = self.current();
@@ -2585,6 +2625,7 @@ impl App {
                     names,
                 )
             }
+            CricrPromptKind::SpellReplace => ("Replacement for: ".to_string(), Vec::new()),
             CricrPromptKind::Topic { default } => {
                 let prefix = if default.is_empty() {
                     "Topic: ".to_string()
@@ -2630,6 +2671,236 @@ impl App {
         let cur = self.current;
         self.buffers[cur].idle_marked = false;
         self.buffers[cur].last_activity_at = Instant::now();
+    }
+
+    fn checker(&mut self) -> Option<&mut Checker> {
+        if self.spell.is_none() {
+            match Checker::new() {
+                Ok(checker) => self.spell = Some(checker),
+                Err(err) => {
+                    self.message = Some(format!("Spell checker unavailable: {err}"));
+                    return None;
+                }
+            }
+        }
+        self.spell.as_mut()
+    }
+
+    fn choices_buffer(&mut self) -> usize {
+        if let Some(idx) = self.buffers.iter().position(|b| b.kind == Kind::Choices) {
+            return idx;
+        }
+        let idx = self.new_buffer(0, "*Choices*".to_string(), Kind::Choices);
+        self.buffers[idx].buffer.set_read_only(true);
+        idx
+    }
+
+    fn refresh_spell_choices(&mut self) {
+        let Some(session) = self.spell_session.as_ref() else {
+            return;
+        };
+        let width = self.viewport_cols.max(1);
+        let lines = session.lines(width);
+        let height = session.height(width);
+        let idx = self.choices_buffer();
+        self.buffers[idx].buffer.set_content(lines);
+        self.buffers[idx].buffer.set_read_only(true);
+        self.buffers[idx].buffer.set_width(width);
+        self.buffers[idx].wrap_width = width;
+        let view = capture_view(&self.buffers[idx].buffer);
+        if self.spell_window.is_none() {
+            let total = self.viewport_rows.saturating_add(1).max(5);
+            let current = self.current;
+            let current_view = capture_view(&self.buffers[current].buffer);
+            match self
+                .windows
+                .insert_above(idx, view, total, height, current, current_view)
+            {
+                Ok(id) => {
+                    self.spell_window = Some(id);
+                    self.spell_total_rows = total;
+                }
+                Err(err) => {
+                    self.spell_session = None;
+                    self.spell_total_rows = 0;
+                    self.message = Some(err.to_string());
+                }
+            }
+        } else if let Some(id) = self.spell_window {
+            self.windows
+                .resize_window(id, self.spell_total_rows, height);
+        }
+    }
+
+    fn spell_word(&mut self) {
+        let Some(target) = self.current().buffer.word_at_point() else {
+            self.message = Some("No word found to check!".to_string());
+            return;
+        };
+        let (correct, suggestions) = {
+            let Some(checker) = self.checker() else {
+                return;
+            };
+            let correct = checker.check(&target.word);
+            let suggestions = if correct {
+                Vec::new()
+            } else {
+                checker.suggest(&target.word, 10)
+            };
+            (correct, suggestions)
+        };
+        if correct {
+            self.message = Some(format!("{} is correct", target.word));
+            return;
+        }
+        let buffer = self.current;
+        let origin = self.current().buffer.point();
+        self.spell_session = Some(SpellSession::new(buffer, target, origin, suggestions));
+        self.refresh_spell_choices();
+        if self.spell_session.is_some() {
+            self.message = Some(emacs::spell::INSTRUCTIONS.to_string());
+        }
+    }
+
+    pub(crate) fn spell_highlight(&self, buffer: usize, row: usize) -> Option<(usize, usize)> {
+        let session = self.spell_session.as_ref()?;
+        (session.buffer == buffer && session.target.row == row)
+            .then_some((session.target.start, session.target.end))
+    }
+
+    pub(crate) fn spell_mode_line(&self, buffer: usize) -> Option<String> {
+        (self.buffers[buffer].kind == Kind::Choices)
+            .then(|| self.spell_session.as_ref().map(SpellSession::mode_line))
+            .flatten()
+    }
+
+    fn end_spell(&mut self, point: Option<Pos>, message: Option<String>) {
+        let session = self.spell_session.take();
+        if let Some(id) = self.spell_window.take() {
+            self.windows.remove_window(id);
+        }
+        self.spell_total_rows = 0;
+        if let (Some(session), Some(point)) = (session, point) {
+            if let Some(buffer) = self.buffers.get_mut(session.buffer) {
+                buffer.buffer.set_point(point);
+            }
+        }
+        self.message = message;
+    }
+
+    fn handle_spell_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(session) = self.spell_session.as_ref() else {
+            return;
+        };
+        let origin = session.origin;
+        if ctrl && matches!(key.code, KeyCode::Char('g')) {
+            self.end_spell(Some(origin), Some("Quit".to_string()));
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('h') | KeyCode::Backspace) {
+            if let Some(session) = self.spell_session.as_mut() {
+                session.help = !session.help;
+            }
+            self.refresh_spell_choices();
+            return;
+        }
+        match key.code {
+            KeyCode::Char(' ') => self.end_spell(Some(origin), None),
+            KeyCode::Char(c @ '0'..='9') => {
+                let Some(choice) = session.choice(c).map(str::to_string) else {
+                    return;
+                };
+                let buffer = session.buffer;
+                let start = session.target.start_pos();
+                let end = session.target.end_pos();
+                let replaced = self
+                    .buffers
+                    .get_mut(buffer)
+                    .is_some_and(|entry| entry.buffer.replace_range(start, end, &choice));
+                if replaced {
+                    self.end_spell(None, None);
+                } else {
+                    self.message = Some("Text is read-only".to_string());
+                }
+            }
+            KeyCode::Char('a' | 'A') => {
+                let word = session.target.word.clone();
+                if let Some(checker) = self.checker() {
+                    checker.accept(&word);
+                }
+                self.end_spell(Some(origin), None);
+            }
+            KeyCode::Char('r') => self.start_spell_replace(),
+            KeyCode::Char('?') => {
+                if let Some(session) = self.spell_session.as_mut() {
+                    session.help = !session.help;
+                }
+                self.refresh_spell_choices();
+            }
+            KeyCode::Char('x') => {
+                self.end_spell(Some(origin), Some("Exited spell-checking".to_string()));
+            }
+            KeyCode::Char('X') => {
+                self.end_spell(None, Some("Spell-checking suspended".to_string()));
+            }
+            KeyCode::Char('q') => self.end_spell(Some(origin), Some("Quit".to_string())),
+            KeyCode::Char('l') if ctrl => {}
+            _ => {}
+        }
+    }
+
+    fn start_spell_replace(&mut self) {
+        let Some(session) = self.spell_session.as_ref() else {
+            return;
+        };
+        self.prompt = Some(emacs::prompt::PromptEdit::with_input(
+            CricrPromptKind::SpellReplace,
+            session.target.word.clone(),
+        ));
+    }
+
+    fn finish_spell_replace(&mut self, replacement: &str) {
+        let Some(session) = self.spell_session.as_ref() else {
+            return;
+        };
+        if replacement.is_empty() {
+            return;
+        }
+        let buffer = session.buffer;
+        let start = session.target.start_pos();
+        let end = session.target.end_pos();
+        let replaced = self
+            .buffers
+            .get_mut(buffer)
+            .is_some_and(|entry| entry.buffer.replace_range(start, end, replacement));
+        if !replaced {
+            self.message = Some("Text is read-only".to_string());
+            return;
+        }
+        let new_end = Pos::new(start.row, start.col + replacement.chars().count());
+        if let Some(session) = self.spell_session.as_mut() {
+            session.target.end = new_end.col;
+            session.target.word = replacement.to_string();
+            session.help = false;
+        }
+        let correct = self
+            .checker()
+            .is_some_and(|checker| checker.check(replacement));
+        if correct {
+            self.end_spell(None, Some(format!("{replacement} is correct")));
+            return;
+        }
+        let suggestions = self
+            .checker()
+            .map(|checker| checker.suggest(replacement, 10))
+            .unwrap_or_default();
+        if let Some(session) = self.spell_session.as_mut() {
+            session.suggestions = suggestions;
+        }
+        self.refresh_spell_choices();
+        self.message = Some(emacs::spell::INSTRUCTIONS.to_string());
     }
 
     fn perform(&mut self, action: Action) {
@@ -2698,6 +2969,7 @@ impl App {
             }
             DabbrevExpand => self.dabbrev_expand(),
             DabbrevComplete => self.dabbrev_complete(),
+            SpellWord => self.spell_word(),
             PageUp => self.page_up(),
             PageDown => self.page_down(),
             Recenter => self.recenter(arg),
@@ -4208,6 +4480,7 @@ fn help_lines() -> Vec<String> {
         "  M-u / M-l / M-c  upcase / downcase / capitalize word",
         "  M-/            dabbrev-expand (complete from a word in the buffer)",
         "  C-M-/          dabbrev-completion (complete prefix and list matches)",
+        "  M-$            spell-check the word at point",
         "  C-k            kill to end of line",
         "  M-Backspace    kill word backward",
         "  M-d            kill word forward",
@@ -7939,5 +8212,73 @@ mod tests {
         );
         assert_eq!(extract_url("http://a.b"), Some("http://a.b".to_string()));
         assert_eq!(extract_url("not-a-url"), None);
+    }
+
+    #[test]
+    fn meta_dollar_reports_correct_words() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("hello");
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::ALT);
+        assert_eq!(app.message.as_deref(), Some("hello is correct"));
+        assert!(app.spell_session.is_none());
+    }
+
+    #[test]
+    fn meta_dollar_opens_choices_and_digit_replaces() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("helllo");
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::ALT);
+        let expected = app
+            .spell_session
+            .as_ref()
+            .unwrap()
+            .choice('0')
+            .unwrap()
+            .to_string();
+        assert!(app.buffers.iter().any(|b| b.kind == Kind::Choices));
+        assert!(app.windows.len() > 1);
+        press(&mut app, KeyCode::Char('0'), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.input(), expected);
+        assert!(app.spell_session.is_none());
+        assert_eq!(app.windows.len(), 1);
+    }
+
+    #[test]
+    fn meta_dollar_space_keeps_the_word() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("helllo");
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.input(), "helllo");
+        assert!(app.spell_session.is_none());
+    }
+
+    #[test]
+    fn meta_dollar_r_replaces_and_rechecks() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("helllo");
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(matches!(
+            app.prompt.as_ref().map(|edit| &edit.kind),
+            Some(CricrPromptKind::SpellReplace)
+        ));
+        app.prompt.as_mut().unwrap().set_input("hello");
+        app.commit_prompt();
+        assert_eq!(app.current().buffer.input(), "hello");
+        assert!(app.spell_session.is_none());
+        assert_eq!(app.message.as_deref(), Some("hello is correct"));
     }
 }

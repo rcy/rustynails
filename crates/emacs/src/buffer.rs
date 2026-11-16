@@ -9,6 +9,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::spell::WordTarget;
+
 /// A position in a buffer: zero-based line (`row`) and character (`col`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
 pub struct Pos {
@@ -1970,6 +1972,103 @@ impl Buffer {
 
     // ---- dabbrev -----------------------------------------------------------
 
+    /// The word at point, or the preceding word when point is between words.
+    /// A word includes internal apostrophes, so `don't` is checked whole.
+    pub fn word_at_point(&self) -> Option<WordTarget> {
+        let row = self.point.row;
+        let min = self.min_col(row);
+        let chars = self.lines[row].chars();
+        let at = self.point.col.max(min).min(chars.len());
+        let (mut start, mut end) = if at < chars.len() && spell_char(chars[at]) {
+            let mut start = at;
+            let mut end = at;
+            while start > min && spell_char(chars[start - 1]) {
+                start -= 1;
+            }
+            while end < chars.len() && spell_char(chars[end]) {
+                end += 1;
+            }
+            (start, end)
+        } else {
+            let mut before = at;
+            while before > min && !spell_char(chars[before - 1]) {
+                before -= 1;
+            }
+            if before > min {
+                let mut start = before;
+                while start > min && spell_char(chars[start - 1]) {
+                    start -= 1;
+                }
+                (start, before)
+            } else {
+                let mut after = at;
+                while after < chars.len() && !spell_char(chars[after]) {
+                    after += 1;
+                }
+                if after >= chars.len() {
+                    return None;
+                }
+                let mut end = after;
+                while end < chars.len() && spell_char(chars[end]) {
+                    end += 1;
+                }
+                (after, end)
+            }
+        };
+        while start < end && chars[start] == '\'' {
+            start += 1;
+        }
+        while end > start && chars[end - 1] == '\'' {
+            end -= 1;
+        }
+        let word: String = chars[start..end].iter().collect();
+        word.chars().any(char::is_alphabetic).then_some(WordTarget {
+            row,
+            start,
+            end,
+            word,
+        })
+    }
+
+    /// Replace the characters between `start` and `end` with `text`.
+    /// IRC input records one undo step; read-only ranges are refused.
+    pub fn replace_range(&mut self, start: Pos, end: Pos, text: &str) -> bool {
+        if !self.editable() || start.row != end.row || start >= end {
+            return false;
+        }
+        if self.is_irc() {
+            let row = self.last_row();
+            let base = self.prompt_len;
+            if start.row != row || end.row != row || start.col < base || end.col < base {
+                return false;
+            }
+            let mut chars: Vec<char> = self.input().chars().collect();
+            let s = (start.col - base).min(chars.len());
+            let e = (end.col - base).min(chars.len());
+            if s > e {
+                return false;
+            }
+            self.record_input_undo();
+            chars.splice(s..e, text.chars());
+            let text: String = chars.into_iter().collect();
+            self.input_set(&text);
+            self.point = Pos::new(row, base + s + text.chars().count());
+        } else {
+            let row = start.row;
+            let mut chars = self.lines[row].chars();
+            let s = start.col.min(chars.len());
+            let e = end.col.min(chars.len());
+            if s > e {
+                return false;
+            }
+            chars.splice(s..e, text.chars());
+            self.lines[row] = Line::plain(chars.into_iter().collect::<String>());
+            self.point = Pos::new(row, s + text.chars().count());
+        }
+        self.scroll_into_view();
+        true
+    }
+
     /// The word immediately before point (the dabbrev abbreviation).
     pub fn word_before_point(&self) -> String {
         let row = self.point.row;
@@ -2122,6 +2221,10 @@ pub fn capitalize_text(word: &[char]) -> String {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn spell_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\''
 }
 
 /// Transpose the two characters around `point`, returning the new point.
@@ -2451,6 +2554,51 @@ mod tests {
         b.set_mark();
         b.set_point(Pos::new(0, 5));
         assert_eq!(b.region_text().unwrap(), "bc");
+    }
+
+    #[test]
+    fn word_at_point_includes_internal_apostrophes() {
+        let mut b = Buffer::text();
+        b.insert_str("hello don't world");
+        b.set_point(Pos::new(0, 8));
+        let word = b.word_at_point().unwrap();
+        assert_eq!(word.word, "don't");
+        assert_eq!((word.start, word.end), (6, 11));
+    }
+
+    #[test]
+    fn word_at_point_uses_the_preceding_word_between_words() {
+        let mut b = Buffer::text();
+        b.insert_str("hello world");
+        b.set_point(Pos::new(0, 5));
+        let word = b.word_at_point().unwrap();
+        assert_eq!(word.word, "hello");
+    }
+
+    #[test]
+    fn word_at_point_ignores_the_irc_prompt() {
+        let mut b = Buffer::with_prompt("> ");
+        b.set_input("hello");
+        b.set_point(Pos::new(0, 1));
+        let word = b.word_at_point().unwrap();
+        assert_eq!(word.word, "hello");
+        assert_eq!(word.start, 2);
+    }
+
+    #[test]
+    fn replace_range_edits_one_word() {
+        let mut b = Buffer::text();
+        b.insert_str("hello world");
+        assert!(b.replace_range(Pos::new(0, 6), Pos::new(0, 11), "there"));
+        assert_eq!(b.line_text(0), "hello there");
+        assert_eq!(b.point(), Pos::new(0, 11));
+    }
+
+    #[test]
+    fn replace_range_refuses_read_only_buffers() {
+        let mut b = Buffer::read_only_from(vec![Line::plain("hello")]);
+        assert!(!b.replace_range(Pos::new(0, 0), Pos::new(0, 5), "there"));
+        assert_eq!(b.line_text(0), "hello");
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub mod prefix;
 pub mod prompt;
 pub mod registry;
 pub mod search;
+pub mod spell;
 pub mod state;
 pub mod terminal;
 pub mod text;

@@ -1,4 +1,4 @@
-# Rust Nails
+# Rusty Nails
 
 In the spirit of [DHH's proclamation](https://www.youtube.com/watch?v=vDjW_dRyKXY) that Rust is a great language to write code in as long as you don't have to read it, I present a vibe-coded clone of the parts of Emacs that I like to use.
 

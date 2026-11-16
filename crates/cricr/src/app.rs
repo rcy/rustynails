@@ -501,6 +501,10 @@ const PREFIX_ECHO_DELAY: Duration = Duration::from_secs(1);
 /// How many matching URLs the browse prompt offers at once.
 const URL_CANDIDATE_LIMIT: usize = 20;
 
+/// Service nicks whose messages go to an existing query buffer, or the server
+/// buffer when no such buffer exists.
+const SERVICE_NICKS: &[&str] = &["NickServ", "SaslServ"];
+
 const COMMANDS: &[&str] = &[
     "/msg",
     "/query",
@@ -926,6 +930,26 @@ impl App {
         self.buffers
             .iter()
             .position(|b| b.server == server && b.target == target && b.kind == kind)
+    }
+
+    /// Find a query buffer by service nick, ignoring case (`/msg nickserv` may
+    /// create `nickserv` while the server sends from `NickServ`).
+    fn find_query_buffer(&self, server: usize, target: &str) -> Option<usize> {
+        self.buffers.iter().position(|b| {
+            b.server == server && b.kind == Kind::Query && b.target.eq_ignore_ascii_case(target)
+        })
+    }
+
+    /// Whether `nick` is a network service (NickServ, SaslServ, or the
+    /// configured NickServ service name).
+    fn is_service_nick(&self, server: usize, nick: &str) -> bool {
+        if SERVICE_NICKS.iter().any(|s| nick.eq_ignore_ascii_case(s)) {
+            return true;
+        }
+        self.servers
+            .get(server)
+            .and_then(|s| s.client_config.nickserv.as_ref())
+            .is_some_and(|ns| nick.eq_ignore_ascii_case(&ns.service))
     }
 
     fn ensure_buffer(&mut self, server: usize, target: String, kind: Kind) -> usize {
@@ -3774,7 +3798,14 @@ impl App {
         match route {
             Route::Server => self.servers[server].buffer,
             Route::Channel(channel) => self.ensure_buffer(server, channel, Kind::Channel),
-            Route::Query(nick) => self.ensure_buffer(server, nick, Kind::Query),
+            Route::Query(nick) => {
+                if self.is_service_nick(server, &nick) {
+                    self.find_query_buffer(server, &nick)
+                        .unwrap_or(self.servers[server].buffer)
+                } else {
+                    self.ensure_buffer(server, nick, Kind::Query)
+                }
+            }
         }
     }
 
@@ -6394,6 +6425,93 @@ mod tests {
         );
         // a private message from another user
         assert_eq!(classify("bob", "me", "me", s), Route::Query("bob".into()));
+    }
+
+    fn query_buffer_count(app: &App) -> usize {
+        app.buffers.iter().filter(|b| b.kind == Kind::Query).count()
+    }
+
+    #[tokio::test]
+    async fn service_notices_without_a_query_buffer_go_to_the_server_buffer() {
+        let mut app = app_with_unreachable_server();
+        let server_buf = app.servers[0].buffer;
+        for (from, text) in [
+            ("NickServ", "You are now identified for nick."),
+            ("SaslServ", "SASL authentication successful"),
+        ] {
+            app.handle_event(
+                0,
+                Event::Notice {
+                    from: from.into(),
+                    target: "nick".into(),
+                    text: text.into(),
+                    tags: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(query_buffer_count(&app), 0, "no service query buffer");
+        let text = buffer_text(&app, server_buf);
+        assert!(text.iter().any(|l| l.contains("You are now identified")));
+        assert!(text.iter().any(|l| l.contains("SASL authentication")));
+    }
+
+    #[tokio::test]
+    async fn service_notices_use_an_existing_query_buffer_case_insensitively() {
+        let mut app = app_with_unreachable_server();
+        let query = app.new_buffer(0, "nickserv".to_string(), Kind::Query);
+        app.handle_event(
+            0,
+            Event::Notice {
+                from: "NickServ".into(),
+                target: "nick".into(),
+                text: "You are now identified for nick.".into(),
+                tags: Vec::new(),
+            },
+        );
+        assert_eq!(query_buffer_count(&app), 1, "no duplicate buffer");
+        let text = buffer_text(&app, query);
+        assert!(text.iter().any(|l| l.contains("You are now identified")));
+    }
+
+    #[tokio::test]
+    async fn service_notice_to_a_channel_routes_to_the_channel() {
+        let mut app = app_with_unreachable_server();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.handle_event(
+            0,
+            Event::Notice {
+                from: "NickServ".into(),
+                target: "#c".into(),
+                text: "channel service notice".into(),
+                tags: Vec::new(),
+            },
+        );
+        assert_eq!(query_buffer_count(&app), 0);
+        let text = buffer_text(&app, ch);
+        assert!(text.iter().any(|l| l.contains("channel service notice")));
+    }
+
+    #[tokio::test]
+    async fn configured_service_nick_falls_back_to_the_server_buffer() {
+        let cfg: Config = toml::from_str(
+            "[history]\nenabled = false\n[[servers]]\nname = \"127.0.0.1\"\nport = 1\ntls = false\nnick = \"nick\"\nnickserv = { password = \"secret\", service = \"AuthServ\" }\n",
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(cfg, tx);
+        let server_buf = app.servers[0].buffer;
+        app.handle_event(
+            0,
+            Event::Notice {
+                from: "AuthServ".into(),
+                target: "nick".into(),
+                text: "identified".into(),
+                tags: Vec::new(),
+            },
+        );
+        assert_eq!(query_buffer_count(&app), 0);
+        let text = buffer_text(&app, server_buf);
+        assert!(text.iter().any(|l| l.contains("identified")));
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub struct Config {
     pub defaults: Defaults,
     pub servers: Vec<ServerConfig>,
     pub ui: UiConfig,
+    pub spell: SpellConfig,
     pub reconnect: ReconnectConfig,
     pub history: HistoryConfig,
 }
@@ -136,7 +137,7 @@ pub struct NickServConfig {
     pub service: Option<String>,
 }
 
-pub use emacs::config::UiConfig;
+pub use emacs::config::{SpellConfig, UiConfig};
 
 /// Default configuration file contents written when none exists.
 pub const TEMPLATE: &str = r##"# cricr configuration
@@ -159,6 +160,13 @@ mouse = true          # capture mouse events for URL clicks and divider dragging
 window_number_delay_ms = 250  # M-g overlay delay in milliseconds
 cursor_fg = "black"   # cursor text color (name or #rrggbb)
 cursor_bg = "yellow"  # cursor background color
+
+# Built-in spell-check dictionaries: en_US, en_GB. To use another language,
+# download its Hunspell .aff and .dic files, put them in one directory as
+# <language>.aff and <language>.dic, and set dictionary_dir to that directory.
+[spell]
+language = "en_US"
+# dictionary_dir = "/path/to/dictionaries"
 
 # After an unexpected drop cricr reconnects with exponential backoff: it waits
 # initial_secs, then doubles the delay on each failed attempt until max_secs.
@@ -328,6 +336,21 @@ mod tests {
         assert_eq!(cfg.ui.cursor_fg, "black");
         assert_eq!(cfg.ui.cursor_bg, "yellow");
         assert!(TEMPLATE.contains("cursor_bg"));
+        assert_eq!(cfg.spell.language, "en_US");
+        assert!(cfg.spell.dictionary_dir.is_none());
+        assert!(TEMPLATE.contains("Built-in spell-check dictionaries: en_US, en_GB"));
+    }
+
+    #[test]
+    fn spell_dictionary_is_configurable() {
+        let cfg: Config =
+            toml::from_str("[spell]\nlanguage = \"de-DE\"\ndictionary_dir = \"C:/dicts\"\n")
+                .unwrap();
+        assert_eq!(cfg.spell.language, "de-DE");
+        assert_eq!(
+            cfg.spell.dictionary_dir.as_deref(),
+            Some(Path::new("C:/dicts"))
+        );
     }
 
     #[test]

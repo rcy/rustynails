@@ -2675,7 +2675,10 @@ impl App {
 
     fn checker(&mut self) -> Option<&mut Checker> {
         if self.spell.is_none() {
-            match Checker::new() {
+            match Checker::load(
+                &self.config.spell.language,
+                self.config.spell.dictionary_dir.as_deref(),
+            ) {
                 Ok(checker) => self.spell = Some(checker),
                 Err(err) => {
                     self.message = Some(format!("Spell checker unavailable: {err}"));
@@ -2737,7 +2740,7 @@ impl App {
             self.message = Some("No word found to check!".to_string());
             return;
         };
-        let (correct, suggestions) = {
+        let (correct, suggestions, dictionary) = {
             let Some(checker) = self.checker() else {
                 return;
             };
@@ -2747,7 +2750,7 @@ impl App {
             } else {
                 checker.suggest(&target.word, 10)
             };
-            (correct, suggestions)
+            (correct, suggestions, checker.language().to_string())
         };
         if correct {
             self.message = Some(format!("{} is correct", target.word));
@@ -2755,7 +2758,13 @@ impl App {
         }
         let buffer = self.current;
         let origin = self.current().buffer.point();
-        self.spell_session = Some(SpellSession::new(buffer, target, origin, suggestions));
+        self.spell_session = Some(SpellSession::new(
+            buffer,
+            target,
+            origin,
+            suggestions,
+            dictionary,
+        ));
         self.refresh_spell_choices();
         if self.spell_session.is_some() {
             self.message = Some(emacs::spell::INSTRUCTIONS.to_string());

@@ -86,6 +86,26 @@ impl Default for UiConfig {
     }
 }
 
+/// The `[spell]` section common to every program.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SpellConfig {
+    /// Dictionary language code. `en_US` and `en_GB` are built in; any other
+    /// language needs a Hunspell `.aff`/`.dic` pair in `dictionary_dir`.
+    pub language: String,
+    /// Directory containing `<language>.aff` and `<language>.dic`.
+    pub dictionary_dir: Option<PathBuf>,
+}
+
+impl Default for SpellConfig {
+    fn default() -> Self {
+        SpellConfig {
+            language: "en_US".to_string(),
+            dictionary_dir: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +153,20 @@ mod tests {
         assert!(ui.mouse);
         assert_eq!(ui.cursor_fg, "black");
         assert_eq!(ui.cursor_bg, "yellow");
+    }
+
+    #[test]
+    fn spell_defaults_and_overrides() {
+        let spell = SpellConfig::default();
+        assert_eq!(spell.language, "en_US");
+        assert!(spell.dictionary_dir.is_none());
+
+        let spell: SpellConfig =
+            toml::from_str("language = \"de_DE\"\ndictionary_dir = \"C:/dictionaries\"\n").unwrap();
+        assert_eq!(spell.language, "de_DE");
+        assert_eq!(
+            spell.dictionary_dir.as_deref(),
+            Some(Path::new("C:/dictionaries"))
+        );
     }
 }

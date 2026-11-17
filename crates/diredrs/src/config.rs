@@ -11,6 +11,7 @@ use crate::shell::ShellProgram;
 #[serde(default)]
 pub struct Config {
     pub ui: UiConfig,
+    pub spell: SpellConfig,
     pub shell: ShellConfig,
 }
 
@@ -22,7 +23,7 @@ pub struct ShellConfig {
     pub program: ShellProgram,
 }
 
-pub use emacs::config::UiConfig;
+pub use emacs::config::{SpellConfig, UiConfig};
 
 /// Default configuration file contents written when none exists.
 pub const TEMPLATE: &str = r##"# diredrs configuration
@@ -36,6 +37,13 @@ window_number_delay_ms = 250  # M-g overlay delay in milliseconds
 mouse = true            # capture mouse events for divider dragging
 cursor_fg = "black"     # cursor text color (name or #rrggbb)
 cursor_bg = "yellow"    # cursor background color
+
+# Built-in spell-check dictionaries: en_US, en_GB. To use another language,
+# download its Hunspell .aff and .dic files, put them in one directory as
+# <language>.aff and <language>.dic, and set dictionary_dir to that directory.
+[spell]
+language = "en_US"
+# dictionary_dir = "/path/to/dictionaries"
 
 # Shell used by M-! (defaults to "powershell" on Windows, "unix" elsewhere).
 # [shell]
@@ -76,6 +84,21 @@ mod tests {
         assert!(TEMPLATE.contains("cursor_bg"));
         assert!(TEMPLATE.contains("[shell]"));
         assert!(TEMPLATE.contains("program = \"powershell\""));
+        assert_eq!(cfg.spell.language, "en_US");
+        assert!(cfg.spell.dictionary_dir.is_none());
+        assert!(TEMPLATE.contains("Built-in spell-check dictionaries: en_US, en_GB"));
+    }
+
+    #[test]
+    fn spell_dictionary_is_configurable() {
+        let cfg: Config =
+            toml::from_str("[spell]\nlanguage = \"de-DE\"\ndictionary_dir = \"C:/dicts\"\n")
+                .unwrap();
+        assert_eq!(cfg.spell.language, "de-DE");
+        assert_eq!(
+            cfg.spell.dictionary_dir.as_deref(),
+            Some(Path::new("C:/dicts"))
+        );
     }
 
     #[test]

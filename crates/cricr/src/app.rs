@@ -3400,10 +3400,12 @@ impl App {
         }
         let completion = if candidates.len() == 1 {
             let c = candidates[0].clone();
-            if is_command || start != 0 {
+            if is_command {
                 c
-            } else {
+            } else if start == 0 {
                 format!("{c}: ")
+            } else {
+                format!("{c} ")
             }
         } else {
             common_prefix(&candidates)
@@ -7814,7 +7816,7 @@ mod tests {
         app.switch_to(ch);
         app.current_mut().buffer.set_input("hello ali");
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(app.current().buffer.input(), "hello alice");
+        assert_eq!(app.current().buffer.input(), "hello alice ");
     }
 
     #[test]

@@ -3400,7 +3400,7 @@ impl App {
         }
         let completion = if candidates.len() == 1 {
             let c = candidates[0].clone();
-            if is_command {
+            if is_command || start != 0 {
                 c
             } else {
                 format!("{c}: ")
@@ -7791,6 +7791,30 @@ mod tests {
         press(&mut app, KeyCode::Char('t'), KeyModifiers::ALT);
         assert_eq!(prompt_input(&app), "world hello");
         assert_eq!(prompt_cursor(&app), 11);
+    }
+
+    #[test]
+    fn tab_at_line_start_completes_nick_with_colon() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.add_nick(ch, "alice");
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("ali");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.input(), "alice: ");
+    }
+
+    #[test]
+    fn tab_mid_line_completes_nick_without_colon() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.add_nick(ch, "alice");
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("hello ali");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.input(), "hello alice");
     }
 
     #[test]

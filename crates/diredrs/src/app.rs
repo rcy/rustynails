@@ -64,7 +64,7 @@ pub enum Kind {
 }
 
 /// One window showing an image buffer, as recorded by the last draw.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePane {
     pub buffer: usize,
     pub area: Rect,
@@ -3123,11 +3123,13 @@ impl App {
         emacs::terminal::repaint_for_buffer_switch(terminal, &mut self.drawn_buffer, self.current)
     }
 
-    pub fn render_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+    /// Render one frame. Returns whether it was a full repaint, so the GUI can
+    /// restore image panes after the blank-cell repair pass.
+    pub fn render_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<bool> {
         let full_repaint = self.repaint_for_buffer_switch(terminal);
         emacs::terminal::render_frame(terminal, full_repaint, |frame| ui::draw(frame, self))
             .map_err(|err| anyhow::anyhow!("{err}"))?;
-        Ok(())
+        Ok(full_repaint)
     }
 
     /// Advance background work (the active shell job). Returns whether a

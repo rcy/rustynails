@@ -10,7 +10,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::Parser;
-use diredrs::app::{App, Kind};
+use diredrs::app::{App, ImagePane, Kind};
 use diredrs::config;
 use emacs_gui::{DecodedImage, GuiOptions, GuiShell, ImageHandle, InputEvent};
 use winit::application::ApplicationHandler;
@@ -181,16 +181,41 @@ impl DiredrsGui {
     }
 
     fn redraw(&mut self) {
-        let panes = {
+        // Queue the panes from the previous frame before drawing text. The
+        // backend consumes its image queue during the text draw, so this keeps
+        // the image on screen instead of removing and re-adding it every frame.
+        let before = self.app.image_panes().to_vec();
+        self.queue_cached_images(&before);
+
+        let full_repaint = {
             let Some(shell) = self.shell.as_mut() else {
                 return;
             };
-            if let Err(err) = self.app.render_frame(shell.terminal_mut()) {
-                eprintln!("diredrs-gui: {err:#}");
+            match self.app.render_frame(shell.terminal_mut()) {
+                Ok(full) => full,
+                Err(err) => {
+                    eprintln!("diredrs-gui: {err:#}");
+                    false
+                }
             }
-            self.app.image_panes().to_vec()
         };
 
+        let after = self.app.image_panes().to_vec();
+        if full_repaint || after != before {
+            let queued = self.queue_cached_images(&after);
+            if queued {
+                if let Some(shell) = self.shell.as_mut() {
+                    if let Err(err) = shell.present_images() {
+                        eprintln!("diredrs-gui: {err:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queue cached images for `panes`, starting loads for uncached ones.
+    /// Returns whether anything was queued.
+    fn queue_cached_images(&mut self, panes: &[ImagePane]) -> bool {
         let mut queued = Vec::new();
         for pane in panes {
             if pane.area.is_empty() {
@@ -213,18 +238,14 @@ impl DiredrsGui {
         }
 
         let Some(shell) = self.shell.as_mut() else {
-            return;
+            return false;
         };
         for (key, area) in &queued {
             if let Some(handle) = self.images.get(key) {
                 shell.queue_image(handle, *area);
             }
         }
-        if !queued.is_empty() {
-            if let Err(err) = shell.present_images() {
-                eprintln!("diredrs-gui: {err:#}");
-            }
-        }
+        !queued.is_empty()
     }
 
     fn request_image(&mut self, key: ImageKey, path: PathBuf) {

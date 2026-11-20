@@ -104,15 +104,19 @@ and must keep working. `diredrs-gui` now displays image files; URL previews in
   enabled. `C-c C-c` builds the Hexl view on demand and switches back without
   creating a second buffer.
 - `App::image_panes()` reports the window rectangle for every image buffer
-  painted in the last frame. `diredrs-gui` renders those panes after the text
-  draw; `rat-wgpu` needs an extra `Backend::draw` call before flush to consume
-  the image queue.
+  painted in the last frame. `diredrs-gui` queues cached images **before** the
+  text draw so key repeats do not flash; it only does the extra
+  `Backend::draw`/flush pass when panes change or a full repaint dropped the
+  image.
+- `GuiShell` supplies an ANSI palette matching the host terminal (Windows
+  Terminal Campbell on Windows, xterm elsewhere). This keeps named colors such
+  as the yellow cursor from using rat-wgpu's much darker VGA defaults.
 - `emacs-gui::image` limits encoded size, source dimensions/pixels, and texture
   size; animated GIFs show the first frame. Decode failures fall back to Hexl
   with an echo-area message.
 - The headless smoke test builds a real `WgpuBackend` without a window, renders
-  an image buffer, toggles to Hexl, and writes `target/headless-diredrs*.png`
-  for inspection.
+  an image buffer, toggles to Hexl, checks a steady-state redraw, and writes
+  `target/headless-diredrs*.png` for inspection.
 - Known limitation: IME preedit is not drawn in-window yet. Rat-wgpu does not
   provide accessibility or native text selection.
 - The GUI binaries hide the Windows console in release builds. Debug builds
@@ -146,7 +150,8 @@ cargo test -p diredrs-gui --test headless_image -- --nocapture
 
 This writes `target/headless-diredrs.png` (image mode) and
 `target/headless-diredrs-hexl.png` (after `C-c C-c`). The test asserts that the
-image is visible, disappears in Hexl mode, and returns when toggled back.
+image is visible, disappears in Hexl mode, returns when toggled back, and
+survives a normal text redraw without being removed from the surface.
 
 Still to check on real hardware: macOS, Linux X11/Wayland, HiDPI changes, IME
 commit/preedit on a CJK keyboard, and mouse divider dragging/URL hover in the

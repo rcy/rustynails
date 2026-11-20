@@ -76,11 +76,34 @@ fn renders_image_buffer_and_toggles_to_hexl_headlessly() {
     c_c_c(&mut app);
     assert_eq!(app.current().kind, Kind::Image);
     drop(handles);
-    let _handles = render_images(&mut terminal, &mut app, &path);
+    let handles = render_images(&mut terminal, &mut app, &path);
     let back_rgba = capture(&terminal, width, height);
     assert!(
         reddish(&back_rgba) > (width * height / 100) as usize,
         "image did not return after toggling back"
+    );
+
+    // A normal key-event redraw queues the existing image before the text draw
+    // and must not remove it from the surface.
+    {
+        let buffer = terminal.backend().image_buffer();
+        let mut buffer = buffer.lock().expect("image buffer");
+        for pane in app.image_panes() {
+            buffer.render(
+                &handles[0],
+                pane.area,
+                ImageArg::new()
+                    .fit(ImageFit::FitCenter)
+                    .clip_area(pane.area),
+            );
+        }
+    }
+    app.render_frame(&mut terminal)
+        .expect("steady-state render");
+    let steady_rgba = capture(&terminal, width, height);
+    assert!(
+        reddish(&steady_rgba) > (width * height / 100) as usize,
+        "image disappeared during a normal text redraw"
     );
 
     app.shutdown();

@@ -82,7 +82,7 @@ pub fn authenticate_lines(payload: &str) -> Vec<String> {
         lines.push(format!("AUTHENTICATE {}", &payload[i..end]));
         i = end;
     }
-    if bytes.len() % 400 == 0 {
+    if bytes.len().is_multiple_of(400) {
         lines.push("AUTHENTICATE +".to_string());
     }
     lines

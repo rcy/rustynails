@@ -36,7 +36,7 @@ impl ArgState {
         }
         let mut n = self.magnitude;
         let mut description = String::from("C-u");
-        while n > 4 && n % 4 == 0 {
+        while n > 4 && n.is_multiple_of(4) {
             description.push_str(" C-u");
             n /= 4;
         }

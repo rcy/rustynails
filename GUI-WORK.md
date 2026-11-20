@@ -87,6 +87,8 @@ and must keep working. Images are a later phase.
   redraw. `App::poll_timers` is shared by the TUI and GUI.
 - Known limitation: IME preedit is not drawn in-window yet. Rat-wgpu does not
   provide accessibility or native text selection.
+- The GUI binaries hide the Windows console in release builds. Debug builds
+  keep it so startup errors are visible.
 
 ## Verification
 
@@ -94,12 +96,9 @@ Run:
 
 ```
 cargo fmt --all --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
-
-Existing clippy warnings in `emacs/src/arg.rs` and `cricr-irc/src/sasl.rs`
-predate this work (newer `manual_is_multiple_of` lint).
 
 Manual Windows smoke tests completed:
 

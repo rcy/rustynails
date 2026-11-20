@@ -204,11 +204,11 @@ impl GuiShell {
         let cell_height = self.terminal.backend().cell_box().height.max(1) as f32;
         self.wheel_y += dy;
         while self.wheel_y >= cell_height {
-            out.push(InputEvent::Mouse(self.scroll_event(false)));
+            out.push(InputEvent::Mouse(self.scroll_event(true)));
             self.wheel_y -= cell_height;
         }
         while self.wheel_y <= -cell_height {
-            out.push(InputEvent::Mouse(self.scroll_event(true)));
+            out.push(InputEvent::Mouse(self.scroll_event(false)));
             self.wheel_y += cell_height;
         }
     }

@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! `diredrs-gui` — the directory editor in a winit window, rendered by
 //! rat-wgpu.
 

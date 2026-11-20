@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! `cricr-gui` — the IRC client in a winit window, rendered by rat-wgpu.
 
 use std::path::PathBuf;

@@ -177,9 +177,22 @@ pub fn kill_region(ctx: &mut KillContext, prev: LastCommand) -> KillOutcome {
     }
 }
 
+/// Text that `C-y` should insert: a new external selection first, otherwise
+/// the top of the kill ring. This mirrors Emacs' `current-kill` calling
+/// `interprogram-paste-function` when the argument is zero.
+pub fn yank_text(ring: &mut KillRing, clipboard_enabled: bool) -> Option<String> {
+    if clipboard_enabled {
+        if let Some(text) = clipboard::take_external_selection() {
+            ring.push(&text, false);
+            return Some(text);
+        }
+    }
+    ring.yank()
+}
+
 /// `C-y`: insert the most recent kill.
 pub fn yank(ctx: &mut KillContext) -> KillOutcome {
-    let Some(text) = ctx.ring.yank() else {
+    let Some(text) = yank_text(ctx.ring, ctx.clipboard) else {
         return KillOutcome::Message("Kill ring is empty".to_string());
     };
     if !ctx.buffer.editable() {

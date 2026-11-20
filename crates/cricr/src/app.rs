@@ -2373,7 +2373,7 @@ impl App {
     }
 
     fn prompt_yank(&mut self) {
-        let Some(text) = self.kills.ring.yank() else {
+        let Some(text) = emacs::kill::yank_text(&mut self.kills.ring, self.kills.clipboard) else {
             return;
         };
         if let Some(edit) = self.prompt.as_mut() {

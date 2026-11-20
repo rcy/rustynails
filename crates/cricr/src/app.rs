@@ -3303,8 +3303,8 @@ impl App {
             .set_scroll(row.saturating_sub(line));
     }
 
-    /// Add text to the kill ring and mirror the result to the system
-    /// clipboard (OSC 52).
+    /// Add text to the kill ring and mirror the result to the native or
+    /// terminal clipboard.
     fn kill_new(&mut self, text: &str, append: bool) {
         self.kills.kill_new(text, append);
     }
@@ -4549,7 +4549,8 @@ fn scratch_lines() -> Vec<String> {
         String::new(),
         "Notes".to_string(),
         "  Pasted text is added to the kill ring (recall with C-y / M-y).".to_string(),
-        "  C-w / M-w / C-k mirror the kill to the system clipboard (OSC 52).".to_string(),
+        "  C-w / M-w / C-k mirror the kill to the system clipboard.".to_string(),
+        "  In the GUI, C-y also takes a new system-clipboard value.".to_string(),
     ]
     .to_vec()
 }
@@ -4631,7 +4632,8 @@ fn help_lines() -> Vec<String> {
         "",
         "Notes",
         "  Pasted text is added to the kill ring (recall with C-y / M-y).",
-        "  C-w / M-w / C-k mirror the kill to the system clipboard (OSC 52).",
+        "  C-w / M-w / C-k mirror the kill to the system clipboard.",
+        "  In the GUI, C-y also takes a new system-clipboard value.",
         "  Your terminal may capture Ctrl+V for paste; rebind it (e.g. to",
         "  Ctrl+Shift+V) if you want C-v to scroll a page.",
     ]

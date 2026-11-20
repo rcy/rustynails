@@ -6465,8 +6465,9 @@ fn help_lines() -> Vec<String> {
         "  M--            negative argument",
         "",
         "Notes",
-        "  C-w / M-w / C-k mirror kills to the system clipboard (OSC 52).",
-        "  On Windows Terminal Ctrl-V pastes (the terminal owns the chord); use",
+        "  C-w / M-w / C-k mirror kills to the system clipboard.",
+        "  In the GUI, C-y also takes a new system-clipboard value.",
+        "  In a terminal Ctrl-V may paste (the terminal owns the chord); use",
         "  the PageDown key, or unbind Ctrl-V in the terminal to get C-v back.",
         "  Pasting into a read-only buffer is refused (\"Text is read-only\").",
     ]

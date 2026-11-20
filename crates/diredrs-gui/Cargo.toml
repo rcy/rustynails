@@ -17,3 +17,8 @@ crossterm = "0.29.0"
 diredrs.workspace = true
 emacs-gui.workspace = true
 winit = "0.30"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rat-wgpu = { version = "=1.0.6", features = ["fallback_font", "fallback_symbol_font", "fallback_emoji_font"] }
+ratatui = "0.30.2"

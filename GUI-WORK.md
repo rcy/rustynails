@@ -7,7 +7,8 @@ as work lands so a fresh agent can continue safely.
 
 Add two windowed programs, `cricr-gui` and `diredrs-gui`, that run the same
 `App` state and ratatui UI as the TUI programs. The TUI binaries stay separate
-and must keep working. Images are a later phase.
+and must keep working. `diredrs-gui` now displays image files; URL previews in
+`cricr-gui` are still a later phase.
 
 ## Decisions
 
@@ -25,6 +26,12 @@ and must keep working. Images are a later phase.
 - IME preedit is not rendered in the first version; commits are inserted.
 - Ratatui must move to 0.30 (`rat-wgpu` uses `ratatui-core ^0.1`), and the
   workspace MSRV becomes 1.87 (`wgpu` 30).
+- Dired image files open in a GUI-only `Kind::Image` buffer. `C-c C-c` toggles
+  that same buffer between Image and Hexl; Wdired keeps its existing
+  `C-c C-c` commit behavior. The TUI still opens image files in Hexl.
+- Image decoding and GPU upload live in `emacs-gui`, not in `diredrs`.
+  `diredrs-gui` loads files off the UI thread and caches textures by
+  path + mtime + size. Images are fitted and centred in their window area.
 
 ## Plan
 
@@ -49,8 +56,12 @@ and must keep working. Images are a later phase.
 5. Verify
    - `cargo fmt --check`, `cargo clippy`, `cargo test`.
    - Manual Windows smoke test; then macOS/Linux as available.
-6. Images later
-   - `WgpuBackend::add_image` + `ImageBuffer` for URL/file previews.
+6. Dired image buffers
+   - `Kind::Image`; image detection/open; `C-c C-c` image/hexl toggle.
+   - `emacs-gui` image decode/upload; `diredrs-gui` cache and render.
+7. Later
+   - `cricr` URL previews.
+   - Inline images and animated GIF playback.
 
 ## Progress
 
@@ -62,7 +73,10 @@ and must keep working. Images are a later phase.
 - [x] cricr-gui
 - [x] diredrs-gui
 - [x] tests, docs, smoke test
-- [ ] images (later)
+- [x] diredrs image buffers and `C-c C-c` toggle
+- [x] headless image-render smoke test
+- [ ] cricr URL previews (later)
+- [ ] inline images / animated GIFs (later)
 
 ## Implementation notes
 
@@ -85,6 +99,20 @@ and must keep working. Images are a later phase.
   `EventLoopProxy`.
 - The GUI renders in `WindowEvent::RedrawRequested`; input/timers request a
   redraw. `App::poll_timers` is shared by the TUI and GUI.
+- `diredrs` image buffers are `Kind::Image` with one blank read-only line.
+  `find_or_create_file` avoids reading the image bytes when image mode is
+  enabled. `C-c C-c` builds the Hexl view on demand and switches back without
+  creating a second buffer.
+- `App::image_panes()` reports the window rectangle for every image buffer
+  painted in the last frame. `diredrs-gui` renders those panes after the text
+  draw; `rat-wgpu` needs an extra `Backend::draw` call before flush to consume
+  the image queue.
+- `emacs-gui::image` limits encoded size, source dimensions/pixels, and texture
+  size; animated GIFs show the first frame. Decode failures fall back to Hexl
+  with an echo-area message.
+- The headless smoke test builds a real `WgpuBackend` without a window, renders
+  an image buffer, toggles to Hexl, and writes `target/headless-diredrs*.png`
+  for inspection.
 - Known limitation: IME preedit is not drawn in-window yet. Rat-wgpu does not
   provide accessibility or native text selection.
 - The GUI binaries hide the Windows console in release builds. Debug builds
@@ -110,12 +138,23 @@ Manual Windows smoke tests completed:
 - release builds (`cargo build --release -p cricr-gui -p diredrs-gui`)
   also launch; release binaries hide the Windows console.
 
+Headless image checks:
+
+```
+cargo test -p diredrs-gui --test headless_image -- --nocapture
+```
+
+This writes `target/headless-diredrs.png` (image mode) and
+`target/headless-diredrs-hexl.png` (after `C-c C-c`). The test asserts that the
+image is visible, disappears in Hexl mode, and returns when toggled back.
+
 Still to check on real hardware: macOS, Linux X11/Wayland, HiDPI changes, IME
 commit/preedit on a CJK keyboard, and mouse divider dragging/URL hover in the
 GUI.
 
-## Next: images
+## Next: cricr URLs
 
-Use `WgpuBackend::add_image(&rgba, w, h)` and `ImageBuffer::render(...)` with
-`ImageArg::fit(...)` for URL previews in cricr and file previews in diredrs.
+Use the same image primitives for URL previews in `cricr-gui`: fetch on demand,
+cache by URL, and keep the preview overlay separate from `diredrs` image
+buffers.
 

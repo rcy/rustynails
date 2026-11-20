@@ -3,17 +3,19 @@
 //! `diredrs-gui` — the directory editor in a winit window, rendered by
 //! rat-wgpu.
 
-use std::path::PathBuf;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::Parser;
-use diredrs::app::App;
+use diredrs::app::{App, Kind};
 use diredrs::config;
-use emacs_gui::{GuiOptions, GuiShell, InputEvent};
+use emacs_gui::{DecodedImage, GuiOptions, GuiShell, ImageHandle, InputEvent};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
 /// A windowed directory editor with Emacs-style editing.
@@ -25,10 +27,30 @@ struct Cli {
     config: Option<PathBuf>,
 }
 
+enum GuiEvent {
+    Image(LoadedImage),
+}
+
+struct LoadedImage {
+    key: ImageKey,
+    path: PathBuf,
+    result: Result<DecodedImage, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImageKey {
+    path: PathBuf,
+    modified_nanos: Option<u128>,
+    len: u64,
+}
+
 struct DiredrsGui {
     app: App,
     shell: Option<GuiShell>,
     options: GuiOptions,
+    proxy: EventLoopProxy<GuiEvent>,
+    images: HashMap<ImageKey, ImageHandle>,
+    pending: HashSet<ImageKey>,
 }
 
 fn main() -> Result<()> {
@@ -44,20 +66,28 @@ fn main() -> Result<()> {
         font_size_px: cfg.ui.font_size_px,
         background: cfg.ui.background,
     };
-    let app = App::new(cfg);
+    let mut app = App::new(cfg);
+    app.enable_image_mode();
 
-    let event_loop = EventLoop::builder().build()?;
+    let event_loop = EventLoop::<GuiEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
     let mut gui = DiredrsGui {
         app,
         shell: None,
         options,
+        proxy,
+        images: HashMap::new(),
+        pending: HashSet::new(),
     };
     event_loop.run_app(&mut gui)?;
     Ok(())
 }
 
-impl ApplicationHandler for DiredrsGui {
+impl ApplicationHandler<GuiEvent> for DiredrsGui {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // A recreated shell has a new backend, so old texture handles are stale.
+        self.images.clear();
+        self.pending.clear();
         match GuiShell::create(event_loop, &self.options) {
             Ok(shell) => {
                 self.shell = Some(shell);
@@ -104,6 +134,12 @@ impl ApplicationHandler for DiredrsGui {
         }
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: GuiEvent) {
+        match event {
+            GuiEvent::Image(image) => self.finish_image_load(image),
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let background = self.app.poll_background();
         let changed = self.app.poll_timers(Instant::now());
@@ -145,16 +181,122 @@ impl DiredrsGui {
     }
 
     fn redraw(&mut self) {
+        let panes = {
+            let Some(shell) = self.shell.as_mut() else {
+                return;
+            };
+            if let Err(err) = self.app.render_frame(shell.terminal_mut()) {
+                eprintln!("diredrs-gui: {err:#}");
+            }
+            self.app.image_panes().to_vec()
+        };
+
+        let mut queued = Vec::new();
+        for pane in panes {
+            if pane.area.is_empty() {
+                continue;
+            }
+            let path = self
+                .app
+                .buffers
+                .get(pane.buffer)
+                .and_then(|buf| (buf.kind == Kind::Image).then(|| PathBuf::from(&buf.name)));
+            let Some(path) = path else {
+                continue;
+            };
+            let key = image_key(&path);
+            if self.images.contains_key(&key) {
+                queued.push((key, pane.area));
+            } else {
+                self.request_image(key, path);
+            }
+        }
+
         let Some(shell) = self.shell.as_mut() else {
             return;
         };
-        if let Err(err) = self.app.render_frame(shell.terminal_mut()) {
-            eprintln!("diredrs-gui: {err:#}");
+        for (key, area) in &queued {
+            if let Some(handle) = self.images.get(key) {
+                shell.queue_image(handle, *area);
+            }
+        }
+        if !queued.is_empty() {
+            if let Err(err) = shell.present_images() {
+                eprintln!("diredrs-gui: {err:#}");
+            }
+        }
+    }
+
+    fn request_image(&mut self, key: ImageKey, path: PathBuf) {
+        if !self.pending.insert(key.clone()) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = DecodedImage::from_file(&path).map_err(|err| format!("{err:#}"));
+            let _ = proxy.send_event(GuiEvent::Image(LoadedImage { key, path, result }));
+        });
+    }
+
+    fn finish_image_load(&mut self, loaded: LoadedImage) {
+        self.pending.remove(&loaded.key);
+        match loaded.result {
+            Ok(image) => {
+                let Some(shell) = self.shell.as_mut() else {
+                    return;
+                };
+                let handle = shell.add_image(&image);
+                self.images.insert(loaded.key, handle);
+                self.evict_images();
+            }
+            Err(err) => {
+                let name = loaded.path.display().to_string();
+                let idx = self
+                    .app
+                    .buffers
+                    .iter()
+                    .position(|buf| buf.kind == Kind::Image && buf.name == name);
+                if let Some(idx) = idx {
+                    if self.app.show_hexl_buffer(idx) {
+                        self.app.message =
+                            Some(format!("Cannot display {name}: {err}; showing hexl"));
+                    }
+                } else {
+                    self.app.message = Some(format!("Cannot display {name}: {err}"));
+                }
+            }
+        }
+        if let Some(shell) = self.shell.as_mut() {
+            shell.request_redraw();
+        }
+    }
+
+    fn evict_images(&mut self) {
+        while self.images.len() > 16 {
+            let Some(key) = self.images.keys().next().cloned() else {
+                break;
+            };
+            self.images.remove(&key);
         }
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
         self.app.shutdown();
         event_loop.exit();
+    }
+}
+
+fn image_key(path: &Path) -> ImageKey {
+    let metadata = fs::metadata(path).ok();
+    let modified_nanos = metadata
+        .as_ref()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos());
+    let len = metadata.map(|meta| meta.len()).unwrap_or(0);
+    ImageKey {
+        path: path.to_path_buf(),
+        modified_nanos,
+        len,
     }
 }

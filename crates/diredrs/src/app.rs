@@ -51,6 +51,8 @@ pub enum Kind {
     Dired,
     /// A read-only file view.
     File,
+    /// A read-only image view (GUI only).
+    Image,
     /// A read-only hex viewer (Emacs `hexl-mode`).
     Hexl,
     /// Read-only output from a shell command.
@@ -59,6 +61,13 @@ pub enum Kind {
     Messages,
     /// The temporary `*Choices*` buffer used by `M-$`.
     Choices,
+}
+
+/// One window showing an image buffer, as recorded by the last draw.
+#[derive(Debug, Clone, Copy)]
+pub struct ImagePane {
+    pub buffer: usize,
+    pub area: Rect,
 }
 
 /// One buffer.
@@ -644,6 +653,10 @@ pub struct App {
     human_sizes: bool,
     /// Rows of padding kept above/below point before scrolling.
     scroll_margin: usize,
+    /// Whether image buffers can be displayed by this frontend.
+    images_enabled: bool,
+    /// Image-buffer windows recorded during the last draw.
+    image_panes: Vec<ImagePane>,
     /// The one shell command currently running, foreground or background.
     shell_job: Option<ShellJob>,
     /// The directory the most recent shell command ran in, for the output buffer.
@@ -708,6 +721,8 @@ impl App {
             pasting_until: None,
             human_sizes,
             scroll_margin,
+            images_enabled: false,
+            image_panes: Vec::new(),
             shell_job: None,
             shell_dir: None,
             shell_foreground_wait: SHELL_FOREGROUND_WAIT,
@@ -754,6 +769,24 @@ impl App {
         &mut self.buffers[i]
     }
 
+    /// Enable image buffers. Only the GUI frontend calls this.
+    pub fn enable_image_mode(&mut self) {
+        self.images_enabled = true;
+    }
+
+    pub fn images_enabled(&self) -> bool {
+        self.images_enabled
+    }
+
+    /// Image-buffer windows from the last draw.
+    pub fn image_panes(&self) -> &[ImagePane] {
+        &self.image_panes
+    }
+
+    pub(crate) fn set_image_panes(&mut self, panes: Vec<ImagePane>) {
+        self.image_panes = panes;
+    }
+
     fn find_buffer(&self, name: &str) -> Option<usize> {
         if let Some(i) = self.buffers.iter().position(|b| b.name == name) {
             return Some(i);
@@ -790,6 +823,7 @@ impl App {
                 None => "Dired".to_string(),
             },
             Kind::Hexl => "Hexl".to_string(),
+            Kind::Image => "Image".to_string(),
             Kind::Shell => "Shell Command".to_string(),
             Kind::Messages => "Messages".to_string(),
             Kind::Choices => "Choices".to_string(),
@@ -1073,7 +1107,7 @@ impl App {
             return Some(dired.dir.clone());
         }
         match self.current().kind {
-            Kind::File | Kind::Hexl => PathBuf::from(&self.current().name)
+            Kind::File | Kind::Hexl | Kind::Image => PathBuf::from(&self.current().name)
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(Path::to_path_buf),
@@ -1324,7 +1358,7 @@ impl App {
     }
 
     /// Open (or switch to) a read-only view of `path`.
-    fn open_file(&mut self, path: PathBuf) {
+    pub fn open_file(&mut self, path: PathBuf) {
         if let Some(idx) = self.find_or_create_file(path) {
             self.switch_to(idx);
         }
@@ -1342,6 +1376,9 @@ impl App {
         let name = path.display().to_string();
         if let Some(idx) = self.find_buffer(&name) {
             return Some(idx);
+        }
+        if self.images_enabled && file::is_image_path(&path) {
+            return self.find_or_create_image(path);
         }
         match fs::read(&path) {
             Ok(bytes) if file::looks_binary(&bytes) => self.find_or_create_hexl(path, bytes),
@@ -1361,12 +1398,49 @@ impl App {
         }
     }
 
+    /// Create an image buffer without reading the file. The GUI decodes it.
+    fn find_or_create_image(&mut self, path: PathBuf) -> Option<usize> {
+        let name = path.display().to_string();
+        if let Some(idx) = self.find_buffer(&name) {
+            return Some(idx);
+        }
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                let buffer = Buffer::read_only_from(vec![Line::plain("")]);
+                Some(self.new_buffer(name, Kind::Image, buffer))
+            }
+            Ok(_) => {
+                self.message = Some(format!("Not a file: {}", path.display()));
+                None
+            }
+            Err(err) => {
+                self.message = Some(format!("Cannot read {}: {err}", path.display()));
+                None
+            }
+        }
+    }
+
     /// Find or create a read-only hex view of a binary file without selecting it.
     fn find_or_create_hexl(&mut self, path: PathBuf, bytes: Vec<u8>) -> Option<usize> {
         let name = path.display().to_string();
         if let Some(idx) = self.find_buffer(&name) {
             return Some(idx);
         }
+        let (buffer, width, truncated) = Self::hexl_buffer(&bytes);
+        let idx = self.new_buffer(name, Kind::Hexl, buffer);
+        self.buffers[idx].hexl_width = Some(width);
+        if truncated {
+            self.message = Some(format!(
+                "{} is large; showing the first {} bytes",
+                path.display(),
+                hexl::MAX_BYTES
+            ));
+        }
+        Some(idx)
+    }
+
+    /// Build a hexl buffer, truncating at `hexl::MAX_BYTES`.
+    fn hexl_buffer(bytes: &[u8]) -> (Buffer, usize, bool) {
         let truncated = bytes.len() > hexl::MAX_BYTES;
         let shown = &bytes[..bytes.len().min(hexl::MAX_BYTES)];
         let mut lines = hexl::render(shown);
@@ -1378,17 +1452,64 @@ impl App {
             )));
         }
         let width = hexl::offset_width(shown.len());
-        let buffer = Buffer::read_only_from(lines);
-        let idx = self.new_buffer(name, Kind::Hexl, buffer);
-        self.buffers[idx].hexl_width = Some(width);
-        if truncated {
-            self.message = Some(format!(
-                "{} is large; showing the first {} bytes",
-                path.display(),
-                hexl::MAX_BYTES
-            ));
+        (Buffer::read_only_from(lines), width, truncated)
+    }
+
+    /// Switch `idx` from image mode to its hexl view.
+    pub fn show_hexl_buffer(&mut self, idx: usize) -> bool {
+        let Some(buf) = self.buffers.get(idx) else {
+            return false;
+        };
+        if buf.kind != Kind::Image {
+            return false;
         }
-        Some(idx)
+        let path = PathBuf::from(&buf.name);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let (buffer, width, truncated) = Self::hexl_buffer(&bytes);
+                self.buffers[idx].kind = Kind::Hexl;
+                self.buffers[idx].hexl_width = Some(width);
+                self.buffers[idx].buffer = buffer;
+                self.drawn_buffer = None;
+                self.message = Some(if truncated {
+                    format!(
+                        "{} is large; showing the first {} bytes",
+                        path.display(),
+                        hexl::MAX_BYTES
+                    )
+                } else {
+                    format!("Displaying {}", path.display())
+                });
+                true
+            }
+            Err(err) => {
+                self.message = Some(format!("Cannot read {}: {err}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// `C-c C-c`: toggle the current image buffer between Image and Hexl.
+    /// Returns whether the key was handled.
+    fn toggle_image_display(&mut self) -> bool {
+        let idx = self.current;
+        let path = PathBuf::from(&self.buffers[idx].name);
+        match self.buffers[idx].kind {
+            Kind::Image => self.show_hexl_buffer(idx),
+            Kind::Hexl if file::is_image_path(&path) => {
+                if !self.images_enabled {
+                    self.message = Some("Image display requires diredrs-gui".to_string());
+                    return true;
+                }
+                self.buffers[idx].kind = Kind::Image;
+                self.buffers[idx].hexl_width = None;
+                self.buffers[idx].buffer = Buffer::read_only_from(vec![Line::plain("")]);
+                self.drawn_buffer = None;
+                self.message = Some(format!("Displaying {}", path.display()));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Put point on the first file line's name.
@@ -3495,6 +3616,11 @@ impl App {
             }
             Prefix::CtrlC => match key.code {
                 KeyCode::Char('c') if ctrl && self.wdired_active() => self.wdired_commit(),
+                KeyCode::Char('c') if ctrl => {
+                    if !self.toggle_image_display() {
+                        self.undefined("C-c", key);
+                    }
+                }
                 KeyCode::Char('k') if ctrl && self.wdired_active() => self.wdired_abort(),
                 KeyCode::Esc if self.wdired_active() => self.wdired_abort(),
                 KeyCode::Char('g') if ctrl => {}
@@ -3668,7 +3794,7 @@ impl App {
             .map(|i| {
                 let buf = &self.buffers[i];
                 let file = match buf.kind {
-                    Kind::Dired | Kind::File | Kind::Hexl => buf.name.clone(),
+                    Kind::Dired | Kind::File | Kind::Hexl | Kind::Image => buf.name.clone(),
                     Kind::Scratch
                     | Kind::Help
                     | Kind::BufferMenu
@@ -6407,6 +6533,9 @@ fn help_lines() -> Vec<String> {
         "  typing              edit the filename at point",
         "  C-k / M-d / C-y     kill and yank within the filename",
         "",
+        "Image buffers (GUI)",
+        "  C-c C-c             toggle between image and hexl display",
+        "",
         "Buffer Menu (C-x C-b)",
         "  n / p / SPC         next / previous line",
         "  m                   mark for display (then v)",
@@ -7541,6 +7670,131 @@ mod tests {
             .line(0)
             .text()
             .starts_with("00000000: 0001 02ff"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opens_image_in_image_mode_when_enabled() {
+        let dir = temp_dir("image-mode");
+        let path = dir.join("photo.PNG");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut app = App::new(Config::default());
+        app.enable_image_mode();
+        app.open_file(path.clone());
+
+        assert_eq!(app.current().kind, Kind::Image);
+        assert_eq!(app.mode_line_mode(), "Image");
+        assert!(!app.current().buffer.editable());
+        assert_eq!(app.current().buffer.line(0).text(), "");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opens_image_in_hexl_without_image_mode() {
+        let dir = temp_dir("image-tui");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]).unwrap();
+
+        let mut app = App::new(Config::default());
+        app.open_file(path.clone());
+
+        assert_eq!(app.current().kind, Kind::Hexl);
+        assert!(app.current().buffer.line(0).text().starts_with("00000000:"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn c_c_c_toggles_image_and_hexl() {
+        let dir = temp_dir("image-toggle");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]).unwrap();
+
+        let mut app = App::new(Config::default());
+        app.enable_image_mode();
+        app.open_file(path.clone());
+        assert_eq!(app.current().kind, Kind::Image);
+
+        ctrl(&mut app, 'c');
+        ctrl(&mut app, 'c');
+        assert_eq!(app.current().kind, Kind::Hexl);
+        assert_eq!(app.mode_line_mode(), "Hexl");
+        assert!(app.current().hexl_width.is_some());
+        assert!(app.current().buffer.line(0).text().starts_with("00000000:"));
+
+        ctrl(&mut app, 'c');
+        ctrl(&mut app, 'c');
+        assert_eq!(app.current().kind, Kind::Image);
+        assert_eq!(app.mode_line_mode(), "Image");
+        assert!(app.current().hexl_width.is_none());
+        assert_eq!(app.current().buffer.line(0).text(), "");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn c_c_c_does_not_toggle_non_image_hexl() {
+        let dir = temp_dir("hexl-toggle-noop");
+        let path = dir.join("data.bin");
+        std::fs::write(&path, [0u8, 1, 2, 3]).unwrap();
+
+        let mut app = App::new(Config::default());
+        app.enable_image_mode();
+        app.open_file(path.clone());
+        assert_eq!(app.current().kind, Kind::Hexl);
+
+        ctrl(&mut app, 'c');
+        ctrl(&mut app, 'c');
+        assert_eq!(app.current().kind, Kind::Hexl);
+        assert_eq!(app.message.as_deref(), Some("C-c C-c is undefined"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn c_c_c_explains_that_images_need_the_gui() {
+        let dir = temp_dir("image-tui-toggle");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]).unwrap();
+
+        let mut app = App::new(Config::default());
+        app.open_file(path.clone());
+        assert_eq!(app.current().kind, Kind::Hexl);
+
+        ctrl(&mut app, 'c');
+        ctrl(&mut app, 'c');
+        assert_eq!(app.current().kind, Kind::Hexl);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Image display requires diredrs-gui")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn image_buffers_report_window_panes() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = temp_dir("image-pane");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut app = App::new(Config::default());
+        app.enable_image_mode();
+        app.open_file(path.clone());
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        assert_eq!(app.image_panes().len(), 1);
+        assert_eq!(app.image_panes()[0].buffer, app.current);
+        assert_eq!(app.image_panes()[0].area.width, 40);
 
         std::fs::remove_dir_all(&dir).ok();
     }

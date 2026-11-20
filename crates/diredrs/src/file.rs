@@ -3,6 +3,24 @@
 //! A file is treated as text unless it contains a NUL byte or is not valid
 //! UTF-8; those are shown in the hex viewer instead (see `hexl`).
 
+use std::path::Path;
+
+/// File extensions the GUI can display as images.
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga",
+];
+
+/// Whether `path` has an extension the GUI can render as an image.
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            IMAGE_EXTENSIONS
+                .iter()
+                .any(|image| ext.eq_ignore_ascii_case(image))
+        })
+}
+
 /// Whether `bytes` look binary (a NUL byte, or not valid UTF-8).
 pub fn looks_binary(bytes: &[u8]) -> bool {
     if bytes.contains(&0) {
@@ -36,6 +54,15 @@ mod tests {
         assert!(looks_binary(b"abc\0def"));
         // A lone high byte is not valid UTF-8.
         assert!(looks_binary(&[0xff, 0xfe, 0x00]));
+    }
+
+    #[test]
+    fn detects_common_image_extensions_case_insensitively() {
+        assert!(is_image_path(Path::new("photo.PNG")));
+        assert!(is_image_path(Path::new("photo.jpeg")));
+        assert!(is_image_path(Path::new("anim.webp")));
+        assert!(!is_image_path(Path::new("notes.txt")));
+        assert!(!is_image_path(Path::new("README")));
     }
 
     #[test]

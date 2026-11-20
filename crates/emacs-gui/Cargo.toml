@@ -11,6 +11,7 @@ anyhow = "1.0.104"
 arboard = "3"
 crossterm = "0.29.0"
 emacs.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga"] }
 log = "0.4"
 rat-wgpu = { version = "=1.0.6", features = ["fallback_font", "fallback_symbol_font", "fallback_emoji_font"] }
 ratatui = "0.30.2"

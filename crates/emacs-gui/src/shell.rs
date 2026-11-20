@@ -10,7 +10,10 @@ use rat_wgpu::event::{winit_to_crossterm_event, WindowEventState};
 use rat_wgpu::font::{
     fallback_emoji_font, fallback_font, fallback_symbol_font, load_font_by_family, Font,
 };
+use rat_wgpu::image::{ImageArg, ImageFit, ImageHandle};
 use rat_wgpu::{WgpuBackend, WgpuBackendBuilder};
+use ratatui::backend::Backend;
+use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::Terminal;
@@ -19,6 +22,7 @@ use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+use crate::image::DecodedImage;
 use crate::input::{ime_text, text_from_key, InputEvent};
 
 /// Options shared by the GUI binaries.
@@ -109,6 +113,44 @@ impl GuiShell {
     pub fn draw(&mut self, draw: impl FnOnce(&mut ratatui::Frame)) -> Result<()> {
         self.terminal
             .draw(draw)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        Ok(())
+    }
+
+    /// Upload a decoded image and return its GPU handle.
+    pub fn add_image(&mut self, image: &DecodedImage) -> ImageHandle {
+        self.terminal
+            .backend_mut()
+            .add_image(&image.rgba, image.width, image.height)
+    }
+
+    /// Queue an image for the next backend draw.
+    pub fn queue_image(&self, handle: &ImageHandle, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
+        let buffer = self.terminal.backend().image_buffer();
+        let mut buffer = buffer.lock().expect("image buffer");
+        buffer.render(
+            handle,
+            area,
+            ImageArg::new().fit(ImageFit::FitCenter).clip_area(area),
+        );
+    }
+
+    /// Draw queued images over the text that has already been rendered.
+    ///
+    /// rat-wgpu consumes its image queue during `Backend::draw`, so a flush
+    /// alone is not enough. The app's text draw has already cleared the image
+    /// panes, leaving blank cells for the image to occupy.
+    pub fn present_images(&mut self) -> Result<()> {
+        self.terminal
+            .backend_mut()
+            .draw(std::iter::empty::<(u16, u16, &Cell)>())
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        self.terminal
+            .backend_mut()
+            .flush()
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         Ok(())
     }

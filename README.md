@@ -26,6 +26,10 @@ In the GUI, `C-y` follows Emacs: it first takes a new system-clipboard
 selection, otherwise it yanks from the kill ring. `C-v` still scrolls a page;
 there is no `Ctrl+Shift+V` paste binding.
 
+`diredrs-gui` opens image files in an `Image` buffer. `C-c C-c` toggles the same
+buffer between the image and its Hexl view; the TUI keeps opening image files
+in Hexl.
+
 ## Layout
 
 ```

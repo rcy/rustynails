@@ -2,10 +2,10 @@
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line as RLine, Text};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{App, Prompt, SplitAxis, WindowView};
+use crate::app::{App, ImagePane, Kind, Prompt, SplitAxis, WindowView};
 use emacs::buffer::Style;
 use emacs::ui::*;
 
@@ -32,6 +32,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .unwrap_or(frame.area());
     app.prepare_active_view(active_area.width as usize, active_area.height as usize);
 
+    let mut image_panes = Vec::new();
     for &(id, buffer_area, mode_area) in &panes {
         let Some(window) = app.window(id) else {
             continue;
@@ -48,7 +49,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else {
             window.view
         };
-        draw_buffer(frame, app, window.buffer, buffer_area, view, active);
+        if app.buffers[window.buffer].kind == Kind::Image {
+            image_panes.push(ImagePane {
+                buffer: window.buffer,
+                area: buffer_area,
+            });
+            frame.render_widget(Clear, buffer_area);
+        } else {
+            draw_buffer(frame, app, window.buffer, buffer_area, view, active);
+        }
         let minor = app.spell_mode_line(window.buffer).unwrap_or_default();
         draw_mode_line(
             frame,
@@ -69,6 +78,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             draw_vertical_border(frame, divider.rect);
         }
     }
+    app.set_image_panes(image_panes);
     app.set_dividers(dividers);
     if app.show_window_numbers() {
         draw_window_numbers(frame, app.cursor_style, &panes, |id| app.window_number(id));

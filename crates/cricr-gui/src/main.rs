@@ -40,8 +40,6 @@ fn main() -> Result<()> {
     let path = cli.config.unwrap_or_else(config::default_path);
     let cfg = config::Config::load(&path)?;
 
-    emacs_gui::install_native_clipboard();
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -91,6 +89,7 @@ impl ApplicationHandler<GuiEvent> for CricrGui {
         match GuiShell::create(event_loop, &self.options) {
             Ok(shell) => {
                 self.shell = Some(shell);
+                emacs_gui::install_native_clipboard();
                 self.redraw();
                 self.update_title();
             }

@@ -36,8 +36,6 @@ fn main() -> Result<()> {
     let path = cli.config.unwrap_or_else(config::default_path);
     let cfg = config::Config::load(&path)?;
 
-    emacs_gui::install_native_clipboard();
-
     let options = GuiOptions {
         title: "diredrs".to_string(),
         width: cfg.ui.window_width,
@@ -63,6 +61,7 @@ impl ApplicationHandler for DiredrsGui {
         match GuiShell::create(event_loop, &self.options) {
             Ok(shell) => {
                 self.shell = Some(shell);
+                emacs_gui::install_native_clipboard();
                 self.redraw();
             }
             Err(err) => {

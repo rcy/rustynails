@@ -57,7 +57,7 @@ and must keep working. Images are a later phase.
 - [x] ratatui 0.30 and MSRV
 - [x] cricr/diredrs lib + bin split
 - [x] clipboard sink + external yank
-- [ ] GUI app APIs
+- [x] GUI app APIs
 - [ ] emacs-gui host
 - [ ] cricr-gui
 - [ ] diredrs-gui

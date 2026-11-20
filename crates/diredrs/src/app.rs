@@ -3002,11 +3002,62 @@ impl App {
         emacs::terminal::repaint_for_buffer_switch(terminal, &mut self.drawn_buffer, self.current)
     }
 
-    fn render_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+    pub fn render_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
         let full_repaint = self.repaint_for_buffer_switch(terminal);
         emacs::terminal::render_frame(terminal, full_repaint, |frame| ui::draw(frame, self))
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         Ok(())
+    }
+
+    /// Advance background work (the active shell job).
+    pub fn poll_background(&mut self) {
+        self.poll_shell_job();
+    }
+
+    /// Run due timers. Returns whether anything that may affect the display
+    /// changed.
+    pub fn poll_timers(&mut self, now: Instant) -> bool {
+        let copy_due = self
+            .copy_flash
+            .as_ref()
+            .is_some_and(|(_, deadline)| *deadline <= now);
+        if copy_due {
+            if let Some((restore, _)) = self.copy_flash.take() {
+                self.current_mut().buffer.set_point(restore);
+            }
+        }
+        let confirm_due = self
+            .confirm_flash
+            .as_ref()
+            .is_some_and(|(_, deadline)| *deadline <= now);
+        self.expire_confirm_flash(now);
+        let prefix_due = emacs::prefix::deadline(&self.prefix_echo).is_some_and(|d| d <= now);
+        self.echo_pending_prefix(now);
+        copy_due || confirm_due || prefix_due
+    }
+
+    /// The next instant at which [`Self::poll_timers`] or
+    /// [`Self::poll_background`] has work to do.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let shell_deadline = self
+            .shell_job
+            .as_ref()
+            .map(|_| Instant::now() + SHELL_POLL_INTERVAL);
+        [
+            self.copy_flash.as_ref().map(|(_, deadline)| *deadline),
+            self.confirm_flash.as_ref().map(|(_, deadline)| *deadline),
+            emacs::prefix::deadline(&self.prefix_echo),
+            shell_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(job) = self.shell_job.as_mut() {
+            job.process.kill();
+        }
     }
 
     pub fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
@@ -3014,10 +3065,25 @@ impl App {
             self.poll_shell_job();
             self.render_frame(terminal)?;
             if self.should_quit {
+                self.shutdown();
                 break;
             }
-            if let Some(event) = self.next_event()? {
-                self.handle_term_event(event);
+            let deadline = self.next_deadline();
+            let now = Instant::now();
+            match deadline {
+                Some(deadline) if deadline > now => {
+                    if event::poll(deadline - now)? {
+                        self.handle_term_event(event::read()?);
+                    } else {
+                        self.poll_timers(Instant::now());
+                    }
+                }
+                Some(_) => {
+                    self.poll_timers(Instant::now());
+                }
+                None => {
+                    self.handle_term_event(event::read()?);
+                }
             }
         }
         Ok(())
@@ -3026,6 +3092,7 @@ impl App {
     /// Wait for the next terminal event, or handle a due prefix hint, invalid
     /// confirmation message, or `M-w` indication once its delay has elapsed.
     /// Returns `None` when a timer fired instead of an event arriving.
+    #[allow(dead_code)]
     fn next_event(&mut self) -> Result<Option<TermEvent>> {
         let prefix_deadline = emacs::prefix::deadline(&self.prefix_echo);
         let confirm_deadline = self.confirm_flash.as_ref().map(|(_, deadline)| *deadline);
@@ -3068,7 +3135,7 @@ impl App {
     /// Handle one terminal event. On Windows a paste arrives as a burst of key
     /// events rather than an `Event::Paste`, so a detected burst is collected
     /// and routed to `handle_paste` instead of being dispatched as commands.
-    fn handle_term_event(&mut self, event: TermEvent) {
+    pub fn handle_term_event(&mut self, event: TermEvent) {
         use crossterm::event::KeyEventKind;
         match event {
             TermEvent::Paste(text) => self.handle_paste(text),
@@ -5677,6 +5744,40 @@ impl App {
         let i = self.current;
         self.buffers[i].buffer.insert_str(&text);
         self.kills.ring.push(&text, false);
+    }
+
+    /// Insert text produced by an IME commit or another non-keystroke source.
+    /// Unlike a paste, this does not touch the kill ring.
+    pub fn handle_text_input(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self
+            .shell_job
+            .as_ref()
+            .is_some_and(|job| job.foreground_until.is_some())
+        {
+            return;
+        }
+        if self.confirm_flash.is_some() {
+            self.resume_confirm();
+        }
+        if self.prompt.is_some() {
+            let filtered: String = text.chars().filter(|c| *c != '\r').collect();
+            self.prompt_insert_str(&filtered);
+            return;
+        }
+        if self.wdired_active() {
+            let filtered: String = text.chars().filter(|c| *c != '\r').collect();
+            self.wdired_insert_text(&filtered);
+            return;
+        }
+        if !self.current().buffer.editable() {
+            self.message = Some("Text is read-only".to_string());
+            return;
+        }
+        let i = self.current;
+        self.buffers[i].buffer.insert_str(text);
     }
 }
 

@@ -64,6 +64,14 @@ pub struct UiConfig {
     pub window_number_delay_ms: u64,
     /// Capture mouse events, including URL clicks and divider dragging.
     pub mouse: bool,
+    /// GUI: font family to use. `None` uses the embedded monospace font.
+    pub font_family: Option<String>,
+    /// GUI: font size in logical pixels.
+    pub font_size_px: u32,
+    /// GUI: initial window width in logical pixels.
+    pub window_width: u32,
+    /// GUI: initial window height in logical pixels.
+    pub window_height: u32,
 }
 
 impl Default for UiConfig {
@@ -82,6 +90,10 @@ impl Default for UiConfig {
             scroll_margin: 1,
             window_number_delay_ms: 250,
             mouse: true,
+            font_family: None,
+            font_size_px: 18,
+            window_width: 1100,
+            window_height: 720,
         }
     }
 }
@@ -153,6 +165,10 @@ mod tests {
         assert!(ui.mouse);
         assert_eq!(ui.cursor_fg, "black");
         assert_eq!(ui.cursor_bg, "yellow");
+        assert_eq!(ui.font_family, None);
+        assert_eq!(ui.font_size_px, 18);
+        assert_eq!(ui.window_width, 1100);
+        assert_eq!(ui.window_height, 720);
     }
 
     #[test]

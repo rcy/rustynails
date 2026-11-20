@@ -37,6 +37,12 @@ window_number_delay_ms = 250  # M-g overlay delay in milliseconds
 mouse = true            # capture mouse events for divider dragging
 cursor_fg = "black"     # cursor text color (name or #rrggbb)
 cursor_bg = "yellow"    # cursor background color
+# GUI only: font family (installed name) and size; omit the family to use the
+# embedded monospace font.
+# font_family = "Cascadia Mono"
+font_size_px = 18
+window_width = 1100
+window_height = 720
 
 # Built-in spell-check dictionaries: en_US, en_GB. To use another language,
 # download its Hunspell .aff and .dic files, put them in one directory as

@@ -629,6 +629,11 @@ pub struct App {
     history_dir: Option<PathBuf>,
     /// The terminal title last written, so it is only emitted when it changes.
     last_title: String,
+    /// When dirty scrollback should next be flushed by the GUI timer loop.
+    history_flush_at: Instant,
+    /// Runtime used to spawn network tasks. `None` when no reactor is running
+    /// (most unit tests, which never connect).
+    runtime: Option<tokio::runtime::Handle>,
     event_tx: mpsc::UnboundedSender<(usize, Event)>,
 }
 
@@ -641,6 +646,9 @@ impl App {
         let cursor_style = Style::fg(Color::parse(&config.ui.cursor_fg).unwrap_or(Color::Black))
             .bg(Color::parse(&config.ui.cursor_bg).unwrap_or(Color::Yellow));
         let history_dir = history::dir(&config);
+        let history_flush_at =
+            Instant::now() + Duration::from_secs(config.history.sync_secs.max(1));
+        let runtime = tokio::runtime::Handle::try_current().ok();
         let mut app = App {
             config,
             servers: Vec::new(),
@@ -688,6 +696,8 @@ impl App {
             last_push_row: 0,
             history_dir,
             last_title: String::new(),
+            history_flush_at,
+            runtime,
             event_tx,
         };
         app.connect_all();
@@ -742,12 +752,20 @@ impl App {
     fn spawn_client_events(&self, server: usize, config: ClientConfig) -> ClientHandle {
         let (handle, rx) = cricr_irc::spawn(config);
         let forward = self.event_tx.clone();
-        tokio::spawn(async move {
+        let task = async move {
             let mut rx = rx;
             while let Some(event) = rx.recv().await {
                 let _ = forward.send((server, event));
             }
-        });
+        };
+        match &self.runtime {
+            Some(runtime) => {
+                runtime.spawn(task);
+            }
+            None => {
+                tokio::spawn(task);
+            }
+        }
         handle
     }
 
@@ -1496,6 +1514,29 @@ impl App {
     /// Whether the terminal window currently has focus.
     pub fn has_focus(&self) -> bool {
         self.focused
+    }
+
+    /// The title a windowed frontend should display.
+    pub fn window_title(&self) -> String {
+        let title = if self.config.ui.title_badge {
+            self.terminal_title()
+        } else {
+            "cricr".to_string()
+        };
+        sanitize_title(&title)
+    }
+
+    /// Whether the app has asked to quit.
+    pub fn should_quit(&self) -> bool {
+        self.should_quit
+    }
+
+    /// Flush history and disconnect from every server before exiting.
+    pub fn shutdown(&mut self) {
+        self.save_all_history();
+        for state in &self.servers {
+            state.handle.quit("cricr");
+        }
     }
 
     /// Whether activity in the current buffer is ignored.
@@ -4171,45 +4212,83 @@ impl App {
         emacs::terminal::repaint_for_buffer_switch(terminal, &mut self.drawn_buffer, self.current)
     }
 
+    /// Render one frame, keeping the viewport height in sync with the backend.
+    pub fn render<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+        let minibuffer = self.minibuffer_height();
+        if let Ok(size) = terminal.size() {
+            // Buffer view height = terminal rows minus the mode line and the
+            // (possibly multi-row) minibuffer.
+            self.viewport_rows = (size.height as usize).saturating_sub(1 + minibuffer as usize);
+        }
+        self.ensure_scroll_visible();
+        let full_repaint = self.repaint_for_buffer_switch(terminal);
+        let mut viewport = None;
+        emacs::terminal::render_frame(terminal, full_repaint, |frame| {
+            viewport = crate::ui::draw(frame, self);
+        })
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+        self.viewport = viewport;
+        Ok(())
+    }
+
+    /// Run due timers (copy flash, prefix echo, reconnects, history flush).
+    /// Returns whether anything that may affect the display changed.
+    pub fn poll_timers(&mut self, now: Instant) -> bool {
+        let copy_due = self
+            .copy_flash
+            .as_ref()
+            .is_some_and(|(_, deadline)| *deadline <= now);
+        if copy_due {
+            if let Some((restore, _)) = self.copy_flash.take() {
+                self.current_mut().buffer.set_point(restore);
+            }
+        }
+        let prefix_due = emacs::prefix::deadline(&self.prefix_echo).is_some_and(|d| d <= now);
+        self.echo_pending_prefix(now);
+        let reconnect_due = self
+            .next_reconnect_deadline()
+            .is_some_and(|d| d <= now);
+        self.run_due_reconnects();
+        let history_due = now >= self.history_flush_at;
+        if history_due {
+            self.save_all_history();
+            self.history_flush_at =
+                now + Duration::from_secs(self.config.history.sync_secs.max(1));
+        }
+        copy_due || prefix_due || reconnect_due || history_due
+    }
+
+    /// The next instant at which [`Self::poll_timers`] has work to do.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let mut deadline = self.history_flush_at;
+        for candidate in [
+            self.copy_flash.map(|(_, deadline)| deadline),
+            emacs::prefix::deadline(&self.prefix_echo),
+            self.next_reconnect_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            deadline = deadline.min(candidate);
+        }
+        Some(deadline)
+    }
+
     pub async fn run<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
         mut net_rx: mpsc::UnboundedReceiver<(usize, Event)>,
         mut term_rx: mpsc::UnboundedReceiver<TermEvent>,
     ) -> Result<()> {
-        // Flush the scrollback cache periodically (interval is configurable).
-        let sync_secs = self.config.history.sync_secs.max(1);
-        let mut history_flush = tokio::time::interval(Duration::from_secs(sync_secs));
-        history_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        history_flush.tick().await; // consume the immediate first tick
-
         loop {
-            let minibuffer = self.minibuffer_height();
-            if let Ok(size) = terminal.size() {
-                // Buffer view height = terminal rows minus the mode line and
-                // the (possibly multi-row) minibuffer.
-                self.viewport_rows = (size.height as usize).saturating_sub(1 + minibuffer as usize);
-            }
-            self.ensure_scroll_visible();
-            let full_repaint = self.repaint_for_buffer_switch(terminal);
-            let mut viewport = None;
-            emacs::terminal::render_frame(terminal, full_repaint, |frame| {
-                viewport = crate::ui::draw(frame, self);
-            })
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
-            self.viewport = viewport;
+            self.render(terminal)?;
             self.sync_title();
             if self.should_quit {
                 self.reset_title();
-                self.save_all_history();
-                for state in &self.servers {
-                    state.handle.quit("cricr");
-                }
+                self.shutdown();
                 break;
             }
-            let flash_deadline = self.copy_flash.map(|(_, deadline)| deadline);
-            let prefix_deadline = emacs::prefix::deadline(&self.prefix_echo);
-            let reconnect_deadline = self.next_reconnect_deadline();
+            let deadline = self.next_deadline();
             tokio::select! {
                 Some((server, event)) = net_rx.recv() => {
                     self.handle_event(server, event);
@@ -4227,44 +4306,15 @@ impl App {
                     }
                     self.handle_term_batch(batch);
                 }
-                // Restore the point after the `M-w` indication flashes.
                 _ = async {
-                    match flash_deadline {
+                    match deadline {
                         Some(deadline) => {
                             tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
                         }
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    if let Some((restore, _)) = self.copy_flash.take() {
-                        self.current_mut().buffer.set_point(restore);
-                    }
-                }
-                // Echo an incomplete prefix key after the user pauses.
-                _ = async {
-                    match prefix_deadline {
-                        Some(deadline) => {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    self.echo_pending_prefix(Instant::now());
-                }
-                // Fire any due reconnect attempts.
-                _ = async {
-                    match reconnect_deadline {
-                        Some(deadline) => {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    self.run_due_reconnects();
-                }
-                // Periodically flush dirty scrollback to the history cache.
-                _ = history_flush.tick() => {
-                    self.save_all_history();
+                    self.poll_timers(Instant::now());
                 }
                 else => break,
             }
@@ -4343,6 +4393,44 @@ impl App {
         self.buffers[i].buffer.insert_str(&inserted);
         // Make pasted text available to C-y / M-y.
         self.kills.ring.push(&inserted, false);
+    }
+
+    /// Insert text produced by an IME commit or another non-keystroke source.
+    /// Unlike a paste, this does not touch the kill ring.
+    pub fn handle_text_input(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.prompt.is_some() {
+            let filtered: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            if !filtered.is_empty() {
+                self.prompt_insert_str(&filtered);
+            }
+            return;
+        }
+        let i = self.current;
+        let inserted = if self.buffers[i].buffer.is_irc() {
+            text.chars()
+                .filter(|c| *c != '\r')
+                .map(|c| if c == '\n' { ' ' } else { c })
+                .collect::<String>()
+        } else {
+            text.to_string()
+        };
+        self.buffers[i].buffer.insert_str(&inserted);
+    }
+
+    /// Handle one terminal event without the TUI's paste-burst batching. The
+    /// GUI delivers pastes as a single `Event::Paste`.
+    pub fn handle_term_event(&mut self, event: TermEvent) {
+        match event {
+            TermEvent::Key(key) => self.handle_key(key),
+            TermEvent::Paste(text) => self.handle_paste(text),
+            TermEvent::Mouse(mouse) => self.handle_mouse(mouse),
+            TermEvent::FocusGained => self.focused = true,
+            TermEvent::FocusLost => self.focused = false,
+            _ => {}
+        }
     }
 }
 
@@ -4559,12 +4647,16 @@ fn help_lines() -> Vec<String> {
 /// are stripped so a buffer name can never inject an escape sequence, and the
 /// result is length-capped.
 fn title_sequence(title: &str) -> String {
-    let sanitized: String = title
+    format!("\u{1b}]2;{}\u{7}", sanitize_title(title))
+}
+
+/// Strip control characters and cap a window-title string.
+fn sanitize_title(title: &str) -> String {
+    title
         .chars()
         .filter(|c| !c.is_control() && *c != '\u{7f}')
         .take(120)
-        .collect();
-    format!("\u{1b}]2;{sanitized}\u{7}")
+        .collect()
 }
 
 /// Give a bare host (`example.com`) a scheme so the OS opener treats it as a

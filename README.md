@@ -9,23 +9,33 @@ So far, I have ~~implemented~~agentically-engineered the following:
 
 ## Usage
 
-Currently each ported major-mode is its own separate binary.
+Currently each ported major-mode is its own separate binary. Each program has
+both a TUI and a GUI version; the GUI ones need a GPU/driver supported by wgpu.
 
 ```
 cargo run --bin cricr
 cargo run --bin diredrs
+cargo run --bin cricr-gui
+cargo run --bin diredrs-gui
 ```
 
 Each program reads its own configuration file by default and accepts
-`--config <path>` to override it.
+`--config <path>` to override it. The GUI programs read the same files.
+
+In the GUI, `C-y` follows Emacs: it first takes a new system-clipboard
+selection, otherwise it yanks from the kill ring. `C-v` still scrolls a page;
+there is no `Ctrl+Shift+V` paste binding.
 
 ## Layout
 
 ```
 crates/emacs/       shared editor core
-crates/cricr/       IRC client binary
+crates/emacs-gui/   shared winit + rat-wgpu host
+crates/cricr/       IRC client library and TUI binary
+crates/cricr-gui/   IRC client GUI binary
 crates/cricr-irc/   IRC protocol library used by cricr
-crates/diredrs/     directory editor binary
+crates/diredrs/     directory editor library and TUI binary
+crates/diredrs-gui/ directory editor GUI binary
 ```
 
 The shared `emacs` crate owns the program-agnostic pieces:

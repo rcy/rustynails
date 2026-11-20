@@ -1,0 +1,17 @@
+[package]
+name = "emacs-gui"
+description = "winit and rat-wgpu window host shared by the rust_emacs GUI programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+arboard = "3"
+crossterm = "0.29.0"
+emacs.workspace = true
+log = "0.4"
+rat-wgpu = { version = "=1.0.6", features = ["fallback_font", "fallback_symbol_font", "fallback_emoji_font"] }
+ratatui = "0.30.2"
+winit = "0.30"

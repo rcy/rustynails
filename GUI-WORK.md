@@ -58,7 +58,63 @@ and must keep working. Images are a later phase.
 - [x] cricr/diredrs lib + bin split
 - [x] clipboard sink + external yank
 - [x] GUI app APIs
-- [ ] emacs-gui host
-- [ ] cricr-gui
-- [ ] diredrs-gui
-- [ ] tests, docs, smoke test
+- [x] emacs-gui host
+- [x] cricr-gui
+- [x] diredrs-gui
+- [x] tests, docs, smoke test
+- [ ] images (later)
+
+## Implementation notes
+
+- `crates/emacs-gui` owns the winit window, `WgpuBackend`, DPI/font sizing,
+  resize, title, native clipboard, and input translation.
+- Rat-wgpu's `winit_to_crossterm_event` is used for ordinary keys/mouse/focus.
+  The adapter handles the gaps itself:
+  - `Ime::Commit` -> `InputEvent::Text` (`App::handle_text_input`).
+  - `Ime::Preedit` is ignored for now; commits only.
+  - Multi-character `Key::Character` -> text.
+  - Pixel mouse-wheel deltas are accumulated into line scrolls.
+  - Resize and scale-factor changes update the backend and font size.
+- There is deliberately **no paste shortcut**. `C-y` consults
+  `emacs::clipboard::take_external_selection()` before the kill ring, matching
+  `current-kill`/`gui-selection-value`. `C-w`/`M-w`/`C-k` write through the
+  native clipboard sink. `C-v` remains page-down; `Ctrl+Shift+V` is not bound.
+- `emacs::clipboard` has a replaceable `ClipboardSink`; TUI keeps OSC 52.
+- cricr records its tokio `Handle` in `App` so reconnects work when the winit
+  loop owns the main thread. Network events arrive through an
+  `EventLoopProxy`.
+- The GUI renders in `WindowEvent::RedrawRequested`; input/timers request a
+  redraw. `App::poll_timers` is shared by the TUI and GUI.
+- Known limitation: IME preedit is not drawn in-window yet. Rat-wgpu does not
+  provide accessibility or native text selection.
+
+## Verification
+
+Run:
+
+```
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+```
+
+Existing clippy warnings in `emacs/src/arg.rs` and `cricr-irc/src/sasl.rs`
+predate this work (newer `manual_is_multiple_of` lint).
+
+Manual Windows smoke tests completed:
+
+- both GUI binaries open and render the same UI as the TUI;
+- typing and dired navigation work;
+- `C-y` inserts a new external clipboard value;
+- `C-k` writes the killed text to the system clipboard;
+- `C-v` pages down and `Ctrl+Shift+V` does not paste.
+
+Still to check on real hardware: macOS, Linux X11/Wayland, HiDPI changes, IME
+commit/preedit on a CJK keyboard, and mouse divider dragging/URL hover in the
+GUI.
+
+## Next: images
+
+Use `WgpuBackend::add_image(&rgba, w, h)` and `ImageBuffer::render(...)` with
+`ImageArg::fit(...)` for URL previews in cricr and file previews in diredrs.
+

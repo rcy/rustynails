@@ -4245,15 +4245,12 @@ impl App {
         }
         let prefix_due = emacs::prefix::deadline(&self.prefix_echo).is_some_and(|d| d <= now);
         self.echo_pending_prefix(now);
-        let reconnect_due = self
-            .next_reconnect_deadline()
-            .is_some_and(|d| d <= now);
+        let reconnect_due = self.next_reconnect_deadline().is_some_and(|d| d <= now);
         self.run_due_reconnects();
         let history_due = now >= self.history_flush_at;
         if history_due {
             self.save_all_history();
-            self.history_flush_at =
-                now + Duration::from_secs(self.config.history.sync_secs.max(1));
+            self.history_flush_at = now + Duration::from_secs(self.config.history.sync_secs.max(1));
         }
         copy_due || prefix_due || reconnect_due || history_due
     }

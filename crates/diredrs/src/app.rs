@@ -3009,9 +3009,12 @@ impl App {
         Ok(())
     }
 
-    /// Advance background work (the active shell job).
-    pub fn poll_background(&mut self) {
+    /// Advance background work (the active shell job). Returns whether a
+    /// redraw is useful.
+    pub fn poll_background(&mut self) -> bool {
+        let was_running = self.shell_job.is_some();
         self.poll_shell_job();
+        was_running || self.shell_job.is_some()
     }
 
     /// Run due timers. Returns whether anything that may affect the display

@@ -1,0 +1,22 @@
+[package]
+name = "cricr-gui"
+description = "A windowed IRC client with Emacs-style editing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cricr-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
+cricr.workspace = true
+cricr-irc.workspace = true
+crossterm = "0.29.0"
+emacs.workspace = true
+emacs-gui.workspace = true
+tokio = { version = "1.53.2", features = ["full"] }
+winit = "0.30"

@@ -70,9 +70,10 @@ impl GuiShell {
         let size = window.inner_size();
         let (fg, bg) = theme_colors(options.background);
 
+        let (fonts, fallbacks) = fonts(options.font_family.as_deref());
         let backend = WgpuBackendBuilder::new()
-            .with_fonts(primary_fonts(options.font_family.as_deref()))
-            .with_fallback_fonts(fallback_fonts())
+            .with_fonts(fonts)
+            .with_fallback_fonts(fallbacks)
             .with_font_size_px(font_size_px)
             .with_width_and_height(size.width.max(1), size.height.max(1))
             .with_fg_color(fg)
@@ -251,25 +252,21 @@ fn theme_colors(background: Background) -> (Color, Color) {
     }
 }
 
-fn primary_fonts(family: Option<&str>) -> Vec<Font> {
-    let mut fonts = family.map(load_font_by_family).unwrap_or_default();
-    if fonts.is_empty() {
-        if let Some(font) = fallback_font() {
-            fonts.push(font);
-        }
+fn fonts(family: Option<&str>) -> (Vec<Font>, Vec<Font>) {
+    let mut primary = family.map(load_font_by_family).unwrap_or_default();
+    let mut fallbacks = Vec::new();
+    match fallback_font() {
+        Some(font) if primary.is_empty() => primary.push(font),
+        Some(font) => fallbacks.push(font),
+        None => {}
     }
-    fonts
-}
-
-fn fallback_fonts() -> Vec<Font> {
-    let mut fonts = Vec::new();
     if let Some(font) = fallback_symbol_font() {
-        fonts.push(font);
+        fallbacks.push(font);
     }
     if let Some(font) = fallback_emoji_font() {
-        fonts.push(font);
+        fallbacks.push(font);
     }
-    fonts
+    (primary, fallbacks)
 }
 
 fn crossterm_modifiers(state: &WindowEventState) -> KeyModifiers {

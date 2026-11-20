@@ -107,6 +107,8 @@ Manual Windows smoke tests completed:
 - `C-y` inserts a new external clipboard value;
 - `C-k` writes the killed text to the system clipboard;
 - `C-v` pages down and `Ctrl+Shift+V` does not paste.
+- release builds (`cargo build --release -p cricr-gui -p diredrs-gui`)
+  also launch; release binaries hide the Windows console.
 
 Still to check on real hardware: macOS, Linux X11/Wayland, HiDPI changes, IME
 commit/preedit on a CJK keyboard, and mouse divider dragging/URL hover in the

@@ -1,23 +1,11 @@
 //! `diredrs` — a standalone, cross-platform TUI directory editor with
 //! Emacs-style editing.
 
-mod app;
-mod buffer_menu;
-mod config;
-mod dired;
-mod disk;
-mod file;
-mod hexl;
-mod message_log;
-mod paste;
-mod shell;
-mod syntax;
-mod ui;
-
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
+use diredrs::{app, config};
 use emacs::terminal::{self, TerminalOptions};
 
 /// A TUI directory editor with Emacs-style editing.

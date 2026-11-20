@@ -1,15 +1,11 @@
 //! `cricr` — a standalone, cross-platform TUI IRC client with Emacs-style
 //! editing and incremental search.
 
-mod app;
-mod config;
-mod history;
-mod ui;
-
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
+use cricr::{app, config};
 use emacs::terminal::{self, TerminalOptions};
 
 /// A standalone TUI IRC client with Emacs-style editing.

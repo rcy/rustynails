@@ -6,7 +6,7 @@ members = ["crates/emacs", "crates/cricr-irc", "crates/cricr", "crates/diredrs"]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-rust-version = "1.85"
+rust-version = "1.87"
 
 [workspace.dependencies]
 cricr-irc = { path = "crates/cricr-irc" }

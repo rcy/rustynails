@@ -19,7 +19,7 @@ cricr-irc.workspace = true
 crossterm = "0.29.0"
 emacs.workspace = true
 directories = "6.0.0"
-ratatui = "0.29.0"
+ratatui = "0.30.2"
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.53.2", features = ["full"] }
 toml = "1.1.8"

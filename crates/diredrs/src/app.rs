@@ -3004,7 +3004,8 @@ impl App {
 
     fn render_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
         let full_repaint = self.repaint_for_buffer_switch(terminal);
-        emacs::terminal::render_frame(terminal, full_repaint, |frame| ui::draw(frame, self))?;
+        emacs::terminal::render_frame(terminal, full_repaint, |frame| ui::draw(frame, self))
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
         Ok(())
     }
 
@@ -5833,6 +5834,11 @@ fn remove_wdired_path(path: &Path) {
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if metadata.file_type().is_dir() {
             let _ = fs::remove_dir_all(path);
+        } else if metadata.file_type().is_symlink()
+            && cfg!(windows)
+            && fs::metadata(path).is_ok_and(|m| m.is_dir())
+        {
+            let _ = fs::remove_dir(path).or_else(|_| fs::remove_file(path));
         } else {
             let _ = fs::remove_file(path);
         }
@@ -5864,21 +5870,32 @@ fn wdired_final_name(
 }
 
 fn directory_has_entries(path: &Path) -> bool {
-    let is_dir = fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false);
-    is_dir
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        return false;
+    }
+    metadata.file_type().is_dir()
         && fs::read_dir(path)
             .map(|mut entries| entries.next().is_some())
             .unwrap_or(true)
 }
 
 fn delete_one(path: &Path, deleted: &mut usize, errors: &mut Vec<String>) {
-    let is_dir = fs::symlink_metadata(path)
+    let metadata = fs::symlink_metadata(path);
+    let is_dir = metadata
+        .as_ref()
         .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    let is_symlink = metadata
+        .as_ref()
+        .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
     let result = if is_dir {
         fs::remove_dir_all(path)
+    } else if is_symlink && cfg!(windows) && fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
     } else {
         fs::remove_file(path)
     };
@@ -7988,7 +8005,7 @@ mod tests {
         let mut app = App::new(Config::default());
         app.open_dired(dired_dir.clone());
         press(&mut app, 't');
-        press(&mut app, 'x');
+        press(&mut app, 'D');
         answer(&mut app, "yes");
 
         assert!(app.prompt.is_none());

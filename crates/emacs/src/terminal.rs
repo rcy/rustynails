@@ -12,7 +12,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::buffer::{Buffer, Cell};
+use ratatui::buffer::{Buffer, Cell, CellDiffOption};
 use ratatui::{Frame, Terminal};
 use unicode_width::UnicodeWidthStr;
 
@@ -69,7 +69,7 @@ pub fn render_frame<B: Backend>(
     terminal: &mut Terminal<B>,
     full_repaint: bool,
     draw: impl FnOnce(&mut Frame),
-) -> std::io::Result<()> {
+) -> Result<(), B::Error> {
     let buffer = {
         let frame = terminal.draw(draw)?;
         full_repaint.then(|| frame.buffer.clone())
@@ -82,7 +82,7 @@ pub fn render_frame<B: Backend>(
     Ok(())
 }
 
-fn paint_missing_blank_cells<B: Backend>(backend: &mut B, buffer: &Buffer) -> std::io::Result<()> {
+fn paint_missing_blank_cells<B: Backend>(backend: &mut B, buffer: &Buffer) -> Result<(), B::Error> {
     let width = buffer.area.width as usize;
     if width == 0 {
         return Ok(());
@@ -90,7 +90,7 @@ fn paint_missing_blank_cells<B: Backend>(backend: &mut B, buffer: &Buffer) -> st
     let mut updates = Vec::new();
     let mut to_skip = 0usize;
     for (i, cell) in buffer.content().iter().enumerate() {
-        if to_skip == 0 && !cell.skip && *cell == Cell::EMPTY {
+        if to_skip == 0 && !cell_is_skipped(cell) && *cell == Cell::EMPTY {
             let x = buffer.area.x + (i % width) as u16;
             let y = buffer.area.y + (i / width) as u16;
             updates.push((x, y, cell));
@@ -98,6 +98,11 @@ fn paint_missing_blank_cells<B: Backend>(backend: &mut B, buffer: &Buffer) -> st
         to_skip = cell.symbol().width().saturating_sub(1);
     }
     backend.draw(updates.into_iter())
+}
+
+#[allow(deprecated)]
+fn cell_is_skipped(cell: &Cell) -> bool {
+    matches!(cell.diff_option, CellDiffOption::Skip) || cell.skip
 }
 
 /// Undo [`init`], restoring the terminal even if the app failed.

@@ -4195,7 +4195,8 @@ impl App {
             let mut viewport = None;
             emacs::terminal::render_frame(terminal, full_repaint, |frame| {
                 viewport = crate::ui::draw(frame, self);
-            })?;
+            })
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
             self.viewport = viewport;
             self.sync_title();
             if self.should_quit {

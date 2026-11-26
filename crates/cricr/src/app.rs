@@ -617,6 +617,9 @@ pub struct App {
     /// A pending prefix key hint (`C-c-`), shown after an idle delay the way
     /// Emacs's `echo-keystrokes` does.
     prefix_echo: Option<(String, Instant)>,
+    /// Whether this key follows an already-shown prefix echo, so the next
+    /// hint in the sequence should update immediately instead of waiting.
+    echo_immediate: bool,
     quoted: bool,
     last_command: LastCommand,
     /// Last position used by `C-l`, for cycling middle/top/bottom.
@@ -689,6 +692,7 @@ impl App {
             prefix: Prefix::None,
             numeric_arg: None,
             prefix_echo: None,
+            echo_immediate: false,
             quoted: false,
             last_command: LastCommand::Other,
             recenter_pos: None,
@@ -1770,6 +1774,11 @@ impl App {
         self.copy_flash = None;
         // ...and the completion list from `dabbrev-completion`.
         self.completions = None;
+        // If the current prefix was already echoed, keep subsequent hints in
+        // that sequence immediate instead of clearing and waiting again.
+        self.echo_immediate = !emacs::prefix::is_pending(&self.prefix_echo)
+            && self.message.is_some()
+            && (self.prefix != Prefix::None || self.numeric_arg.is_some());
         // ...and cancels an overdue-but-unshown prefix hint or window overlay.
         emacs::prefix::clear(&mut self.prefix_echo);
         self.set_show_window_numbers(false);
@@ -1887,8 +1896,9 @@ impl App {
     }
 
     fn show_argument(&mut self) {
+        self.message = None;
         if let Some(arg) = self.numeric_arg {
-            self.message = Some(format!("C-u {}-", arg.value()));
+            self.start_echo(&arg.description());
         }
     }
 
@@ -1907,15 +1917,24 @@ impl App {
         } else {
             PREFIX_ECHO_DELAY
         };
-        emacs::prefix::arm(&mut self.prefix_echo, hint, delay);
+        self.start_echo_after(hint, delay);
     }
 
     fn start_echo(&mut self, hint: &str) {
-        emacs::prefix::arm(&mut self.prefix_echo, hint, PREFIX_ECHO_DELAY);
+        self.start_echo_after(hint, PREFIX_ECHO_DELAY);
     }
 
-    fn show_echo_hint(&mut self, hint: String) {
-        self.message = Some(hint);
+    fn start_echo_after(&mut self, hint: &str, delay: Duration) {
+        if self.echo_immediate {
+            self.show_echo_hint(hint);
+        } else {
+            emacs::prefix::arm(&mut self.prefix_echo, hint, delay);
+        }
+    }
+
+    fn show_echo_hint(&mut self, hint: &str) {
+        emacs::prefix::clear(&mut self.prefix_echo);
+        self.message = Some(hint.to_string());
         if self.prefix == Prefix::MetaG {
             self.set_show_window_numbers(true);
         }
@@ -1924,7 +1943,7 @@ impl App {
     /// Show the pending prefix hint once its delay has elapsed.
     fn echo_pending_prefix(&mut self, now: Instant) {
         if let Some(hint) = emacs::prefix::take_due(&mut self.prefix_echo, now) {
-            self.show_echo_hint(hint);
+            self.show_echo_hint(&hint);
         }
     }
 
@@ -4871,6 +4890,61 @@ mod tests {
         app.echo_pending_prefix(Instant::now() + PREFIX_ECHO_DELAY);
         assert_eq!(app.message.as_deref(), Some("C-c-"));
         assert!(app.prefix_echo.is_none());
+    }
+
+    #[test]
+    fn numeric_argument_echo_waits_and_matches_emacs() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        // Nothing is echoed immediately; a bare C-u describes itself as "C-u".
+        assert_eq!(app.message, None);
+        assert!(app.prefix_echo.is_some());
+        app.echo_pending_prefix(Instant::now() + PREFIX_ECHO_DELAY);
+        assert_eq!(app.message.as_deref(), Some("C-u"));
+
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.message.as_deref(), Some("C-u C-u"));
+
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.message.as_deref(), Some("C-u C-u C-u"));
+    }
+
+    #[test]
+    fn echoed_numeric_argument_updates_immediately() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        app.echo_pending_prefix(Instant::now() + PREFIX_ECHO_DELAY);
+        assert_eq!(app.message.as_deref(), Some("C-u"));
+
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        assert_eq!(app.message.as_deref(), Some("C-u 3"));
+        assert!(app.prefix_echo.is_none());
+
+        press(&mut app, KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(app.message.as_deref(), Some("C-u 34"));
+        assert!(app.prefix_echo.is_none());
+    }
+
+    #[test]
+    fn typed_numeric_arguments_echo_as_numbers() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        app.echo_pending_prefix(Instant::now() + PREFIX_ECHO_DELAY);
+        assert_eq!(app.message.as_deref(), Some("C-u 3"));
+
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('-'), KeyModifiers::ALT);
+        app.echo_pending_prefix(Instant::now() + PREFIX_ECHO_DELAY);
+        assert_eq!(app.message.as_deref(), Some("C-u -"));
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        assert_eq!(app.message.as_deref(), Some("C-u -2"));
     }
 
     #[test]

@@ -2154,7 +2154,10 @@ impl App {
     }
 
     fn start_browse_url(&mut self) {
-        self.prompt = Some(self.start_prompt(CricrPromptKind::BrowseUrl));
+        let mut edit = self.start_prompt(CricrPromptKind::BrowseUrl);
+        // The display is oldest-first, so start on the newest URL.
+        edit.selected = None;
+        self.prompt = Some(edit);
     }
 
     fn start_kill_buffer(&mut self) {
@@ -2192,6 +2195,23 @@ impl App {
             .filter(|u| needle.is_empty() || u.to_lowercase().contains(&needle))
             .take(URL_CANDIDATE_LIMIT)
             .collect()
+    }
+
+    /// URLs as the browse prompt displays them: oldest first, so the newest
+    /// sits immediately above the prompt like the buffer's latest lines.
+    fn browse_url_candidates(&self, input: &str) -> Vec<String> {
+        let mut urls = self.url_candidates(input);
+        urls.reverse();
+        urls
+    }
+
+    /// The browse prompt starts on the newest URL, the last displayed item.
+    fn browse_url_selected(
+        edit: &emacs::prompt::PromptEdit<CricrPromptKind>,
+        count: usize,
+    ) -> usize {
+        let last = count.saturating_sub(1);
+        edit.selected.unwrap_or(last).min(last)
     }
 
     fn buffer_urls(&self) -> Vec<String> {
@@ -2287,6 +2307,9 @@ impl App {
 
     fn prompt_move(&mut self, count: usize, delta: isize) {
         if let Some(edit) = self.prompt.as_mut() {
+            if edit.kind == CricrPromptKind::BrowseUrl && edit.selected.is_none() && count > 0 {
+                edit.selected = Some(count - 1);
+            }
             edit.move_selection(count, delta);
         }
     }
@@ -2499,7 +2522,7 @@ impl App {
                 .into_iter()
                 .map(|i| self.buffers[i].target.clone())
                 .collect::<Vec<_>>(),
-            CricrPromptKind::BrowseUrl => self.url_candidates(&edit.input),
+            CricrPromptKind::BrowseUrl => self.browse_url_candidates(&edit.input),
             CricrPromptKind::KillBuffer => self
                 .kill_candidates(&edit.input)
                 .into_iter()
@@ -2554,8 +2577,8 @@ impl App {
                 }
             }
             CricrPromptKind::BrowseUrl => {
-                let urls = self.url_candidates(&edit.input);
-                let selected = edit.selected_index(urls.len());
+                let urls = self.browse_url_candidates(&edit.input);
+                let selected = Self::browse_url_selected(&edit, urls.len());
                 let url = urls.get(selected).cloned().or_else(|| {
                     (!edit.input.trim().is_empty()).then(|| edit.input.trim().to_string())
                 });
@@ -2671,9 +2694,10 @@ impl App {
                     names,
                 )
             }
-            CricrPromptKind::BrowseUrl => {
-                ("Browse URL: ".to_string(), self.url_candidates(&edit.input))
-            }
+            CricrPromptKind::BrowseUrl => (
+                "Browse URL: ".to_string(),
+                self.browse_url_candidates(&edit.input),
+            ),
             CricrPromptKind::KillBuffer => {
                 let names = self
                     .kill_candidates(&edit.input)
@@ -2695,11 +2719,22 @@ impl App {
                 (prefix, Vec::new())
             }
         };
-        let selected = edit.selected_index(candidates.len());
+        let selected = if edit.kind == CricrPromptKind::BrowseUrl {
+            Self::browse_url_selected(edit, candidates.len())
+        } else {
+            edit.selected_index(candidates.len())
+        };
         let (prompt, cursor, candidates, selected) =
             emacs::prompt::view(&prefix, edit, candidates, selected);
         let (candidates, selected) = emacs::prompt::visible_candidates(candidates, selected);
         Some((prompt, cursor, candidates, selected))
+    }
+
+    /// Whether the active prompt is drawn below its candidate list.
+    pub fn prompt_below_candidates(&self) -> bool {
+        self.prompt
+            .as_ref()
+            .is_some_and(|edit| edit.kind == CricrPromptKind::BrowseUrl)
     }
 
     /// Height of the minibuffer area, expanded to show prompt candidates.
@@ -8388,13 +8423,103 @@ mod tests {
         let (_, _, candidates, selected) = app.prompt_view().unwrap();
         assert_eq!(candidates.len(), emacs::prompt::PROMPT_CANDIDATE_ROWS);
         assert_eq!(selected, 2);
-        assert_eq!(candidates[selected], "https://example.com/9");
+        assert_eq!(candidates[selected], "https://example.com/10");
 
         app.prompt.as_mut().unwrap().selected = Some(19);
         let (_, _, candidates, selected) = app.prompt_view().unwrap();
         assert_eq!(candidates.len(), emacs::prompt::PROMPT_CANDIDATE_ROWS);
         assert_eq!(selected, emacs::prompt::PROMPT_CANDIDATE_ROWS - 1);
+        assert_eq!(candidates[selected], "https://example.com/19");
+    }
+
+    #[test]
+    fn browse_url_prompt_lists_oldest_first_and_selects_newest() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        for text in [
+            "https://a.example",
+            "https://b.example",
+            "https://a.example",
+        ] {
+            app.push_line(ch, Line::plain(text));
+        }
+        app.start_browse_url();
+        let (prefix, _, candidates, selected) = app.prompt_view().unwrap();
+        assert_eq!(prefix, "Browse URL: ");
+        assert_eq!(candidates, vec!["https://b.example", "https://a.example"]);
+        assert_eq!(selected, candidates.len() - 1);
+        assert_eq!(candidates[selected], "https://a.example");
+    }
+
+    #[test]
+    fn browse_url_prompt_arrows_move_toward_older_urls() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        for i in 0..3 {
+            app.push_line(ch, Line::plain(format!("https://example.com/{i}")));
+        }
+        app.start_browse_url();
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        let (_, _, candidates, selected) = app.prompt_view().unwrap();
+        assert_eq!(candidates[selected], "https://example.com/1");
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        let (_, _, candidates, selected) = app.prompt_view().unwrap();
         assert_eq!(candidates[selected], "https://example.com/0");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        let (_, _, candidates, selected) = app.prompt_view().unwrap();
+        assert_eq!(candidates[selected], "https://example.com/1");
+    }
+
+    #[test]
+    fn browse_url_prompt_draws_newest_urls_above_the_prompt() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        for i in 0..8 {
+            app.push_line(ch, Line::plain(format!("https://example.com/{i}")));
+        }
+        app.start_browse_url();
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let row = |y: usize| -> String {
+            buffer.content()[y * width..(y + 1) * width]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        assert!(row(11).starts_with("Browse URL:"));
+        assert!(row(10).contains("https://example.com/7"));
+        assert!(row(9).contains("https://example.com/6"));
+
+        app.prompt.as_mut().unwrap().set_input("7");
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let row = |y: usize| -> String {
+            buffer.content()[y * width..(y + 1) * width]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        assert!(row(11).starts_with("Browse URL:"));
+        assert!(row(10).contains("https://example.com/7"));
+        assert!(row(6).trim().is_empty());
     }
 
     #[test]

@@ -94,6 +94,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             message_cursor: app.message_cursor(),
             cursor_style: app.cursor_style,
             show_prompt_cursor: true,
+            prompt_below_candidates: false,
         },
     );
 }

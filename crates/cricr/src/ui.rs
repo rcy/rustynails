@@ -119,6 +119,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Viewport> {
             message_cursor: None,
             cursor_style: app.cursor_style,
             show_prompt_cursor: app.has_focus(),
+            prompt_below_candidates: app.prompt_below_candidates(),
         },
     );
     viewport

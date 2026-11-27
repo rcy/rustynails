@@ -393,25 +393,43 @@ pub struct MinibufferView<'a> {
     pub cursor_style: Style,
     /// Whether to draw the cursor inside the prompt input.
     pub show_prompt_cursor: bool,
+    /// Draw the prompt line below its candidates, keeping it at the bottom of
+    /// the minibuffer.
+    pub prompt_below_candidates: bool,
 }
 
 /// Draw the minibuffer: the active prompt, the isearch query, or an echo-area
 /// message.
 pub fn draw_minibuffer(frame: &mut Frame, area: Rect, view: MinibufferView<'_>) {
     if let Some((prompt, cursor, candidates, selected)) = view.prompt {
-        let mut lines: Vec<RLine> = Vec::with_capacity(candidates.len() + 1);
         let mut cells: Vec<(char, Style)> = prompt.chars().map(|c| (c, Style::default())).collect();
         if view.show_prompt_cursor {
             place_cursor(&mut cells, cursor, view.cursor_style);
         }
-        lines.push(to_rline(&cells));
-        for (i, candidate) in candidates.iter().enumerate() {
-            let style = if i == selected {
-                RStyle::default().add_modifier(Modifier::REVERSED)
-            } else {
-                RStyle::default()
-            };
-            lines.push(RLine::from(RSpan::styled(format!("  {candidate}"), style)));
+        let prompt_line = to_rline(&cells);
+        let candidate_lines: Vec<RLine> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, candidate)| {
+                let style = if i == selected {
+                    RStyle::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    RStyle::default()
+                };
+                RLine::from(RSpan::styled(format!("  {candidate}"), style))
+            })
+            .collect();
+        let mut lines: Vec<RLine> = Vec::with_capacity(candidates.len() + 1);
+        if view.prompt_below_candidates {
+            let pad = (area.height as usize).saturating_sub(candidate_lines.len() + 1);
+            for _ in 0..pad {
+                lines.push(RLine::from(""));
+            }
+            lines.extend(candidate_lines);
+            lines.push(prompt_line);
+        } else {
+            lines.push(prompt_line);
+            lines.extend(candidate_lines);
         }
         frame.render_widget(Paragraph::new(Text::from(lines)), area);
         return;

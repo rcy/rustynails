@@ -67,6 +67,7 @@ pub fn handle_key(buffer: &mut Buffer, search: &mut Search, key: KeyEvent) -> Se
             SearchKey::Quit
         }
         KeyCode::Char('s') if ctrl => {
+            search.remember(buffer.point());
             search.direction = SearchDirection::Forward;
             if search.query.is_empty() {
                 if let Some(last) = search.last_query.clone() {
@@ -77,6 +78,7 @@ pub fn handle_key(buffer: &mut Buffer, search: &mut Search, key: KeyEvent) -> Se
             SearchKey::Handled
         }
         KeyCode::Char('r') if ctrl => {
+            search.remember(buffer.point());
             search.direction = SearchDirection::Backward;
             if search.query.is_empty() {
                 if let Some(last) = search.last_query.clone() {
@@ -91,13 +93,15 @@ pub fn handle_key(buffer: &mut Buffer, search: &mut Search, key: KeyEvent) -> Se
             SearchKey::Handled
         }
         KeyCode::Char(c) if !ctrl && !alt => {
+            search.remember(buffer.point());
             search.query.push(c);
             run(buffer, search, false);
             SearchKey::Handled
         }
         KeyCode::Backspace => {
-            search.query.pop();
-            run(buffer, search, false);
+            if let Some(point) = search.undo() {
+                buffer.set_point(point);
+            }
             SearchKey::Handled
         }
         KeyCode::Enter => {
@@ -136,6 +140,7 @@ fn yank_word_or_char(buffer: &mut Buffer, search: &mut Search) {
     if text.is_empty() {
         return;
     }
+    search.remember(buffer.point());
     search.query.push_str(&text.to_lowercase());
     run(buffer, search, false);
 }
@@ -274,5 +279,80 @@ mod tests {
         let key = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
         handle_key(&mut buf, &mut search, key);
         assert_eq!(search.query, "alpha beta");
+    }
+
+    #[test]
+    fn backspace_restores_the_previous_match_point() {
+        let mut buf = buffer("web xx emb yy");
+        buf.end_of_buffer();
+        let mut search = Search::default();
+        start(&buf, &mut search, SearchDirection::Backward);
+
+        let type_key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let backspace = || KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+
+        handle_key(&mut buf, &mut search, type_key('e'));
+        assert_eq!(buf.point(), Pos::new(0, 7));
+
+        handle_key(&mut buf, &mut search, type_key('b'));
+        assert_eq!(buf.point(), Pos::new(0, 1));
+
+        handle_key(&mut buf, &mut search, backspace());
+        assert_eq!(search.query, "e");
+        assert_eq!(buf.point(), Pos::new(0, 7));
+
+        handle_key(&mut buf, &mut search, type_key('m'));
+        assert_eq!(search.query, "em");
+        assert_eq!(buf.point(), Pos::new(0, 7));
+        assert_eq!(search.match_end, Some(Pos::new(0, 9)));
+    }
+
+    #[test]
+    fn backspace_walks_back_through_input_items() {
+        let mut buf = buffer("abc");
+        let mut search = Search::default();
+        start(&buf, &mut search, SearchDirection::Forward);
+        for c in ['a', 'b', 'c'] {
+            handle_key(
+                &mut buf,
+                &mut search,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
+        }
+        assert_eq!(search.query, "abc");
+
+        let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        handle_key(&mut buf, &mut search, backspace);
+        assert_eq!(search.query, "ab");
+        handle_key(&mut buf, &mut search, backspace);
+        assert_eq!(search.query, "a");
+        handle_key(&mut buf, &mut search, backspace);
+        assert_eq!(search.query, "");
+        handle_key(&mut buf, &mut search, backspace);
+        assert_eq!(search.query, "");
+    }
+
+    #[test]
+    fn backspace_undoes_a_ctrl_w_yank_as_one_item() {
+        let mut buf = buffer("alpha beta");
+        let mut search = Search::default();
+        start(&buf, &mut search, SearchDirection::Forward);
+        search.query = "alpha".to_string();
+        run(&mut buf, &mut search, false);
+
+        handle_key(
+            &mut buf,
+            &mut search,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(search.query, "alpha beta");
+
+        handle_key(
+            &mut buf,
+            &mut search,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert_eq!(search.query, "alpha");
+        assert_eq!(buf.point(), Pos::new(0, 0));
     }
 }

@@ -354,12 +354,10 @@ mod tests {
 
     #[test]
     fn isearch_cursor_sits_at_the_match_edge() {
-        let mut search = Search {
-            active: true,
-            direction: SearchDirection::Forward,
-            match_end: Some(Pos::new(0, 4)),
-            ..Search::default()
-        };
+        let mut search = Search::default();
+        search.active = true;
+        search.direction = SearchDirection::Forward;
+        search.match_end = Some(Pos::new(0, 4));
         assert_eq!(display_point(&search, Pos::new(0, 0)), Pos::new(0, 4));
         search.direction = SearchDirection::Backward;
         assert_eq!(display_point(&search, Pos::new(0, 0)), Pos::new(0, 0));

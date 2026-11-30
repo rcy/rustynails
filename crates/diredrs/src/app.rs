@@ -6486,6 +6486,7 @@ fn help_lines() -> Vec<String> {
         "  C-v / M-v      scroll up / down a screen",
         "  C-s / C-r      incremental search forward / backward",
         "  C-s C-s        repeat the last search",
+        "  C-w            yank the next word or char into the search",
         "",
         "Editing (in writable buffers)",
         "  RET            insert a newline",

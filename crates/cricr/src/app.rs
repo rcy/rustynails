@@ -4624,6 +4624,7 @@ fn help_lines() -> Vec<String> {
         "  C-l            recenter (middle / top / bottom)",
         "  C-s / C-r      incremental search forward / backward",
         "  C-s C-s        repeat the last search",
+        "  C-w            yank the next word or char into the search",
         "",
         "Editing",
         "  RET            send input (scrollback: open URL or copy line)",

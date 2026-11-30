@@ -86,6 +86,10 @@ pub fn handle_key(buffer: &mut Buffer, search: &mut Search, key: KeyEvent) -> Se
             run(buffer, search, true);
             SearchKey::Handled
         }
+        KeyCode::Char('w') if ctrl => {
+            yank_word_or_char(buffer, search);
+            SearchKey::Handled
+        }
         KeyCode::Char(c) if !ctrl && !alt => {
             search.query.push(c);
             run(buffer, search, false);
@@ -121,6 +125,19 @@ pub fn cancel(buffer: &mut Buffer, search: &mut Search) {
     if let Some(origin) = search.cancel() {
         buffer.set_point(origin);
     }
+}
+
+/// `C-w`: pull the next word or character from the buffer into the query,
+/// like Emacs' `isearch-yank-word-or-char`. Yanked text is downcased to match
+/// the default `search-upper-case` value of `not-yanks`.
+fn yank_word_or_char(buffer: &mut Buffer, search: &mut Search) {
+    let start = search.match_end.unwrap_or_else(|| buffer.point());
+    let text = buffer.next_word_or_char(start);
+    if text.is_empty() {
+        return;
+    }
+    search.query.push_str(&text.to_lowercase());
+    run(buffer, search, false);
 }
 
 /// Whether a key is a motion command that should exit isearch and then move.
@@ -207,5 +224,55 @@ mod tests {
         let key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
         assert_eq!(handle_key(&mut buf, &mut search, key), SearchKey::Quit);
         assert!(!search.active);
+    }
+
+    #[test]
+    fn ctrl_w_yanks_the_next_word() {
+        let mut buf = buffer("alpha beta gamma");
+        let mut search = Search::default();
+        start(&buf, &mut search, SearchDirection::Forward);
+        search.query = "alpha".to_string();
+        run(&mut buf, &mut search, false);
+        let key = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(handle_key(&mut buf, &mut search, key), SearchKey::Handled);
+        assert_eq!(search.query, "alpha beta");
+        assert_eq!(search.match_end, Some(Pos::new(0, 10)));
+    }
+
+    #[test]
+    fn repeated_ctrl_w_extends_a_word_at_a_time() {
+        let mut buf = buffer("alpha beta gamma");
+        let mut search = Search::default();
+        start(&buf, &mut search, SearchDirection::Forward);
+        search.query = "alpha".to_string();
+        run(&mut buf, &mut search, false);
+        let key = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        handle_key(&mut buf, &mut search, key);
+        handle_key(&mut buf, &mut search, key);
+        assert_eq!(search.query, "alpha beta gamma");
+    }
+
+    #[test]
+    fn ctrl_w_yanks_a_single_char_between_punctuation() {
+        let mut buf = buffer("a--b");
+        let mut search = Search::default();
+        start(&buf, &mut search, SearchDirection::Forward);
+        search.query = "a".to_string();
+        run(&mut buf, &mut search, false);
+        let key = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        handle_key(&mut buf, &mut search, key);
+        assert_eq!(search.query, "a-");
+    }
+
+    #[test]
+    fn ctrl_w_downcases_yanked_text() {
+        let mut buf = buffer("Alpha Beta");
+        let mut search = Search::default();
+        start(&buf, &mut search, SearchDirection::Forward);
+        search.query = "alpha".to_string();
+        run(&mut buf, &mut search, false);
+        let key = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        handle_key(&mut buf, &mut search, key);
+        assert_eq!(search.query, "alpha beta");
     }
 }

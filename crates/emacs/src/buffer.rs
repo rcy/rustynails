@@ -2069,6 +2069,29 @@ impl Buffer {
         true
     }
 
+    /// Text of the next word or single character at `from`, used by isearch
+    /// `C-w` (`isearch-yank-word-or-char`). If the character at `from` or the
+    /// one after it is a word constituent, advance through the rest of that
+    /// word; otherwise take the single next character.
+    pub fn next_word_or_char(&self, from: Pos) -> String {
+        let chars = self.lines[from.row].chars();
+        let at = from.col.min(chars.len());
+        let word_at = |i: usize| chars.get(i).is_some_and(|&c| is_word(c));
+        let end = if word_at(at) || word_at(at + 1) {
+            let mut col = at;
+            while col < chars.len() && !is_word(chars[col]) {
+                col += 1;
+            }
+            while col < chars.len() && is_word(chars[col]) {
+                col += 1;
+            }
+            col
+        } else {
+            (at + 1).min(chars.len())
+        };
+        chars[at..end].iter().collect()
+    }
+
     /// The word immediately before point (the dabbrev abbreviation).
     pub fn word_before_point(&self) -> String {
         let row = self.point.row;

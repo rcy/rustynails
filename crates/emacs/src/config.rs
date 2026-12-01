@@ -62,7 +62,8 @@ pub struct UiConfig {
     pub scroll_margin: usize,
     /// Delay in milliseconds before `M-g` shows window numbers.
     pub window_number_delay_ms: u64,
-    /// Capture mouse events, including URL clicks and divider dragging.
+    /// Capture mouse events, including URL clicks, wheel scrolling, and
+    /// divider dragging.
     pub mouse: bool,
     /// GUI: font family to use. `None` uses the embedded monospace font.
     pub font_family: Option<String>,

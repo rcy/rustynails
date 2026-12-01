@@ -156,7 +156,7 @@ fill_column = 80      # max word-wrap column; narrow windows wrap sooner (0 = of
 clipboard = true      # mirror kills/copies to the system clipboard (OSC 52)
 title_badge = true    # show buffers with activity in the terminal title (OSC 2)
 background = "dark"   # or "light"
-mouse = true          # capture mouse events for URL clicks and divider dragging
+mouse = true          # capture mouse events for URL clicks, wheel scrolling, and divider dragging
 window_number_delay_ms = 250  # M-g overlay delay in milliseconds
 cursor_fg = "black"   # cursor text color (name or #rrggbb)
 cursor_bg = "yellow"  # cursor background color

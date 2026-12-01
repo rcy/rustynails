@@ -512,6 +512,9 @@ const PREFIX_ECHO_DELAY: Duration = Duration::from_secs(1);
 /// How many matching URLs the browse prompt offers at once.
 const URL_CANDIDATE_LIMIT: usize = 20;
 
+/// Wrapped rows moved by one mouse-wheel notch (Emacs `mouse-wheel-scroll-amount`).
+const WHEEL_LINES: usize = 5;
+
 /// Service nicks whose messages go to an existing query buffer, or the server
 /// buffer when no such buffer exists.
 const SERVICE_NICKS: &[&str] = &["NickServ", "SaslServ"];
@@ -2301,6 +2304,8 @@ impl App {
                 self.windows.drag_to(mouse.column, mouse.row);
             }
             MouseEventKind::Up(MouseButton::Left) => self.windows.end_drag(),
+            MouseEventKind::ScrollUp => self.wheel_scroll(true),
+            MouseEventKind::ScrollDown => self.wheel_scroll(false),
             _ => {}
         }
     }
@@ -3319,6 +3324,15 @@ impl App {
     fn page_down(&mut self) {
         let n = self.page_lines();
         self.current_mut().buffer.page_forward(n);
+    }
+
+    /// Scroll one mouse-wheel notch, carrying point so the cursor stays visible.
+    fn wheel_scroll(&mut self, up: bool) {
+        if up {
+            self.current_mut().buffer.page_backward(WHEEL_LINES);
+        } else {
+            self.current_mut().buffer.page_forward(WHEEL_LINES);
+        }
     }
 
     /// `C-l`: Emacs `recenter-top-bottom`. Without an argument the window
@@ -4664,7 +4678,7 @@ fn help_lines() -> Vec<String> {
         "  M-g M-f/M-b    move focus right / left",
         "  M-g M-p/M-n    move focus up / down",
         "  M-g 1-9 / 0    jump to window 1-9 / 10",
-        "  mouse          drag a divider to resize windows",
+        "  mouse          drag a divider to resize; wheel scrolls the buffer",
         "",
         "IRC commands",
         "  C-c C-n        /names",
@@ -7481,6 +7495,48 @@ mod tests {
             })
             .unwrap();
         assert_eq!(app.windows.areas(), before);
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_current_buffer() {
+        use crossterm::event::MouseEventKind;
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        for i in 0..50 {
+            app.push_line(ch, Line::plain(format!("line {i}")));
+        }
+        app.switch_to(ch);
+        app.viewport_rows = 10;
+        let bottom = app.current().buffer.point().row;
+
+        mouse(&mut app, MouseEventKind::ScrollUp, 0, 0);
+        assert_eq!(app.current().buffer.point().row, bottom - WHEEL_LINES);
+
+        mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
+        assert_eq!(app.current().buffer.point().row, bottom);
+    }
+
+    #[test]
+    fn mouse_wheel_scrolling_stops_at_buffer_ends() {
+        use crossterm::event::MouseEventKind;
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        for i in 0..10 {
+            app.push_line(ch, Line::plain(format!("line {i}")));
+        }
+        app.switch_to(ch);
+        app.viewport_rows = 10;
+        let bottom = app.current().buffer.point().row;
+
+        for _ in 0..10 {
+            mouse(&mut app, MouseEventKind::ScrollUp, 0, 0);
+        }
+        assert_eq!(app.current().buffer.point().row, 0);
+
+        for _ in 0..10 {
+            mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
+        }
+        assert_eq!(app.current().buffer.point().row, bottom);
     }
 
     #[test]

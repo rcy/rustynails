@@ -2294,10 +2294,14 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse = Some((mouse.column, mouse.row));
-                if !self.windows.start_drag_at(mouse.column, mouse.row) {
-                    if let Some(url) = self.url_at_screen(mouse.column, mouse.row) {
-                        self.open_url(&url);
-                    }
+                if self.windows.start_drag_at(mouse.column, mouse.row) {
+                    return;
+                }
+                if self.focus_window_at(mouse.column, mouse.row) {
+                    return;
+                }
+                if let Some(url) = self.url_at_screen(mouse.column, mouse.row) {
+                    self.open_url(&url);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -3344,6 +3348,19 @@ impl App {
                 && row < area.y.saturating_add(area.height);
             inside.then_some(*id)
         })
+    }
+
+    /// Focus the pane under a click, leaving its cursor where the pane last
+    /// had it. Returns whether a different window was selected.
+    fn focus_window_at(&mut self, column: u16, row: u16) -> bool {
+        let Some(id) = self.window_at_screen(column, row) else {
+            return false;
+        };
+        if id == self.active_window_id() {
+            return false;
+        }
+        self.select_window(id);
+        true
     }
 
     /// Scroll the pane under the pointer without moving focus. The active
@@ -4722,7 +4739,7 @@ fn help_lines() -> Vec<String> {
         "  M-g M-f/M-b    move focus right / left",
         "  M-g M-p/M-n    move focus up / down",
         "  M-g 1-9 / 0    jump to window 1-9 / 10",
-        "  mouse          drag a divider to resize; wheel scrolls the buffer",
+        "  mouse          click focuses; drag a divider; wheel scrolls that window",
         "",
         "IRC commands",
         "  C-c C-n        /names",
@@ -7686,6 +7703,60 @@ mod tests {
         assert_eq!(scrolled.scroll, 15);
         assert_eq!(app.current().buffer.point(), active_point);
         assert_eq!(app.current().buffer.scroll(), active_scroll);
+    }
+
+    #[test]
+    fn clicking_a_pane_focuses_it_without_moving_the_cursor() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let b = app.new_buffer(0, "#b".to_string(), Kind::Channel);
+        for i in 0..50 {
+            app.push_line(a, Line::plain(format!("a {i}")));
+            app.push_line(b, Line::plain(format!("b {i}")));
+        }
+        app.switch_to(a);
+        app.split_active_window(SplitAxis::Right);
+        let ids = app.windows.ids();
+        let inactive = ids[1];
+        let view = capture_view(&app.buffers[b].buffer);
+        app.set_window_buffer(inactive, b, view);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+
+        let area = app
+            .windows
+            .areas()
+            .iter()
+            .find(|(id, _)| *id == inactive)
+            .map(|(_, area)| *area)
+            .unwrap();
+        let saved = WindowView {
+            point: Pos::new(25, 0),
+            scroll: 20,
+            scroll_sub: 0,
+            width: area.width as usize,
+        };
+        app.windows.set_window_view(inactive, saved);
+
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            area.x + 1,
+            area.y + 1,
+        );
+
+        assert_eq!(app.active_window_id(), inactive);
+        assert_eq!(app.current().target, "#b");
+        assert_eq!(app.current().buffer.point(), saved.point);
+        assert_eq!(app.current().buffer.scroll(), saved.scroll);
     }
 
     #[test]

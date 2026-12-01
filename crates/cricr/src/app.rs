@@ -2304,8 +2304,8 @@ impl App {
                 self.windows.drag_to(mouse.column, mouse.row);
             }
             MouseEventKind::Up(MouseButton::Left) => self.windows.end_drag(),
-            MouseEventKind::ScrollUp => self.wheel_scroll(true),
-            MouseEventKind::ScrollDown => self.wheel_scroll(false),
+            MouseEventKind::ScrollUp => self.wheel_scroll_at(mouse.column, mouse.row, true),
+            MouseEventKind::ScrollDown => self.wheel_scroll_at(mouse.column, mouse.row, false),
             _ => {}
         }
     }
@@ -3332,6 +3332,50 @@ impl App {
             self.current_mut().buffer.page_backward(WHEEL_LINES);
         } else {
             self.current_mut().buffer.page_forward(WHEEL_LINES);
+        }
+    }
+
+    /// The window whose buffer area contains a screen coordinate.
+    fn window_at_screen(&self, column: u16, row: u16) -> Option<WindowId> {
+        self.windows.areas().iter().find_map(|(id, area)| {
+            let inside = column >= area.x
+                && column < area.x.saturating_add(area.width)
+                && row >= area.y
+                && row < area.y.saturating_add(area.height);
+            inside.then_some(*id)
+        })
+    }
+
+    /// Scroll the pane under the pointer without moving focus. The active
+    /// buffer keeps its live view when the same buffer is shown in another pane.
+    fn wheel_scroll_at(&mut self, column: u16, row: u16, up: bool) {
+        let Some(id) = self.window_at_screen(column, row) else {
+            self.wheel_scroll(up);
+            return;
+        };
+        if id == self.active_window_id() {
+            self.wheel_scroll(up);
+            return;
+        }
+        let Some(window) = self.window(id) else {
+            return;
+        };
+        let target = window.buffer;
+        let view = window.view;
+        let current = self.current;
+        let current_view = capture_view(&self.buffers[current].buffer);
+
+        restore_view(&mut self.buffers[target].buffer, view);
+        if up {
+            self.buffers[target].buffer.page_backward(WHEEL_LINES);
+        } else {
+            self.buffers[target].buffer.page_forward(WHEEL_LINES);
+        }
+        let scrolled = capture_view(&self.buffers[target].buffer);
+        self.windows.set_window_view(id, scrolled);
+
+        if target == current {
+            restore_view(&mut self.buffers[current].buffer, current_view);
         }
     }
 
@@ -7537,6 +7581,111 @@ mod tests {
             mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
         }
         assert_eq!(app.current().buffer.point().row, bottom);
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_pane_under_the_pointer_without_focusing_it() {
+        use crossterm::event::MouseEventKind;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let b = app.new_buffer(0, "#b".to_string(), Kind::Channel);
+        for i in 0..50 {
+            app.push_line(a, Line::plain(format!("a {i}")));
+            app.push_line(b, Line::plain(format!("b {i}")));
+        }
+        app.switch_to(a);
+        app.split_active_window(SplitAxis::Right);
+        let ids = app.windows.ids();
+        let inactive = ids[1];
+        let view = capture_view(&app.buffers[b].buffer);
+        app.set_window_buffer(inactive, b, view);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+
+        let area = app
+            .windows
+            .areas()
+            .iter()
+            .find(|(id, _)| *id == inactive)
+            .map(|(_, area)| *area)
+            .unwrap();
+        app.windows.set_window_view(
+            inactive,
+            WindowView {
+                point: Pos::new(25, 0),
+                scroll: 20,
+                scroll_sub: 0,
+                width: area.width as usize,
+            },
+        );
+        let active_point = app.current().buffer.point();
+        let active_scroll = app.current().buffer.scroll();
+
+        mouse(&mut app, MouseEventKind::ScrollUp, area.x + 1, area.y + 1);
+
+        let scrolled = app.window(inactive).unwrap().view;
+        assert_eq!(scrolled.point, Pos::new(20, 0));
+        assert_eq!(scrolled.scroll, 15);
+        assert_eq!(app.active_window_id(), ids[0]);
+        assert_eq!(app.current().buffer.point(), active_point);
+        assert_eq!(app.current().buffer.scroll(), active_scroll);
+    }
+
+    #[test]
+    fn mouse_wheel_on_a_duplicate_buffer_pane_keeps_the_active_view() {
+        use crossterm::event::MouseEventKind;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = app_without_servers();
+        let a = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        for i in 0..50 {
+            app.push_line(a, Line::plain(format!("line {i}")));
+        }
+        app.switch_to(a);
+        app.split_active_window(SplitAxis::Right);
+        let ids = app.windows.ids();
+        let inactive = ids[1];
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+
+        let area = app
+            .windows
+            .areas()
+            .iter()
+            .find(|(id, _)| *id == inactive)
+            .map(|(_, area)| *area)
+            .unwrap();
+        app.windows.set_window_view(
+            inactive,
+            WindowView {
+                point: Pos::new(25, 0),
+                scroll: 20,
+                scroll_sub: 0,
+                width: area.width as usize,
+            },
+        );
+        let active_point = app.current().buffer.point();
+        let active_scroll = app.current().buffer.scroll();
+
+        mouse(&mut app, MouseEventKind::ScrollUp, area.x + 1, area.y + 1);
+
+        let scrolled = app.window(inactive).unwrap().view;
+        assert_eq!(scrolled.point, Pos::new(20, 0));
+        assert_eq!(scrolled.scroll, 15);
+        assert_eq!(app.current().buffer.point(), active_point);
+        assert_eq!(app.current().buffer.scroll(), active_scroll);
     }
 
     #[test]

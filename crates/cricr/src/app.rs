@@ -7540,6 +7540,31 @@ mod tests {
     }
 
     #[test]
+    fn mouse_wheel_counts_a_no_wrap_separator_as_one_row() {
+        use crossterm::event::MouseEventKind;
+        let mut app = app_without_servers();
+        app.fill_column = 80;
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        for i in 0..12 {
+            app.push_line(ch, Line::plain(format!("line {i}")));
+        }
+        app.insert_marker(ch, 10);
+        app.switch_to(ch);
+        // The marker keeps its old width when the pane narrows, but it is still
+        // a single row on screen.
+        app.reflow_visible_buffers(&[(ch, 40)]);
+        app.viewport_rows = 10;
+        app.prepare_active_view(40, 10);
+        let before = app.current().buffer.scroll();
+
+        mouse(&mut app, MouseEventKind::ScrollUp, 0, 0);
+        assert_eq!(
+            app.current().buffer.scroll(),
+            before.saturating_sub(WHEEL_LINES)
+        );
+    }
+
+    #[test]
     fn switching_buffers_forces_one_full_repaint() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;

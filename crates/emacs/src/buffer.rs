@@ -1106,7 +1106,12 @@ impl Buffer {
     }
 
     /// Wrapped rows a line occupies at the current width (an empty line is 1).
+    /// Separator/rule lines are never wrapped by the renderer, even when they
+    /// arrived at a wider wrap width than the current pane.
     fn line_rows(&self, line: usize) -> usize {
+        if self.lines[line].no_wrap {
+            return 1;
+        }
         let n = self.lines[line].char_len();
         if n == 0 {
             1
@@ -3173,6 +3178,33 @@ mod visual_tests {
         assert_eq!(b.point(), Pos::new(0, 10));
         b.page_backward(1); // up one row -> start of line 0
         assert_eq!(b.point(), Pos::new(0, 0));
+    }
+
+    #[test]
+    fn no_wrap_lines_occupy_one_display_row() {
+        let mut b = Buffer::with_prompt("> ");
+        b.set_width(10);
+        b.push_line(Line::plain("-".repeat(30)).no_wrap());
+        assert_eq!(b.line_rows(0), 1);
+    }
+
+    #[test]
+    fn paging_does_not_miscount_no_wrap_separator_rows() {
+        let mut b = Buffer::with_prompt("> ");
+        b.set_width(10);
+        b.push_plain("one");
+        b.push_plain("two");
+        b.push_line(Line::plain("-".repeat(30)).no_wrap());
+        b.push_plain("three");
+        b.push_plain("four");
+        b.end_of_buffer();
+        b.ensure_point_visible(4, 0);
+        let before = b.offset_from_top();
+
+        b.page_backward(1);
+        assert_eq!(b.offset_from_top(), before);
+        b.page_forward(1);
+        assert_eq!(b.offset_from_top(), before);
     }
 
     #[test]

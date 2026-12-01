@@ -3332,6 +3332,8 @@ impl App {
 
     /// Scroll one mouse-wheel notch, carrying point so the cursor stays visible.
     fn wheel_scroll(&mut self, up: bool) {
+        let height = self.viewport_rows.max(1);
+        self.normalize_wheel_view(self.current, height);
         if up {
             self.current_mut().buffer.page_backward(WHEEL_LINES);
         } else {
@@ -3339,15 +3341,27 @@ impl App {
         }
     }
 
-    /// The window whose buffer area contains a screen coordinate.
-    fn window_at_screen(&self, column: u16, row: u16) -> Option<WindowId> {
+    /// Align the buffer's internal view top with what the window actually shows
+    /// before paging, so bottom anchoring cannot make the cursor move first.
+    fn normalize_wheel_view(&mut self, buf: usize, height: usize) {
+        let top = emacs::ui::buffer_display_top(&self.buffers[buf].buffer, height);
+        self.buffers[buf].buffer.set_scroll(top);
+    }
+
+    /// The window and buffer area containing a screen coordinate.
+    fn window_area_at_screen(&self, column: u16, row: u16) -> Option<(WindowId, Rect)> {
         self.windows.areas().iter().find_map(|(id, area)| {
             let inside = column >= area.x
                 && column < area.x.saturating_add(area.width)
                 && row >= area.y
                 && row < area.y.saturating_add(area.height);
-            inside.then_some(*id)
+            inside.then_some((*id, *area))
         })
+    }
+
+    /// The window whose buffer area contains a screen coordinate.
+    fn window_at_screen(&self, column: u16, row: u16) -> Option<WindowId> {
+        self.window_area_at_screen(column, row).map(|(id, _)| id)
     }
 
     /// Focus the pane under a click, leaving its cursor where the pane last
@@ -3366,7 +3380,7 @@ impl App {
     /// Scroll the pane under the pointer without moving focus. The active
     /// buffer keeps its live view when the same buffer is shown in another pane.
     fn wheel_scroll_at(&mut self, column: u16, row: u16, up: bool) {
-        let Some(id) = self.window_at_screen(column, row) else {
+        let Some((id, area)) = self.window_area_at_screen(column, row) else {
             self.wheel_scroll(up);
             return;
         };
@@ -3383,6 +3397,7 @@ impl App {
         let current_view = capture_view(&self.buffers[current].buffer);
 
         restore_view(&mut self.buffers[target].buffer, view);
+        self.normalize_wheel_view(target, area.height as usize);
         if up {
             self.buffers[target].buffer.page_backward(WHEEL_LINES);
         } else {
@@ -7757,6 +7772,36 @@ mod tests {
         assert_eq!(app.current().target, "#b");
         assert_eq!(app.current().buffer.point(), saved.point);
         assert_eq!(app.current().buffer.scroll(), saved.scroll);
+    }
+
+    #[test]
+    fn mouse_wheel_keeps_a_server_buffer_cursor_on_its_screen_row() {
+        use crossterm::event::MouseEventKind;
+        let mut app = app_without_servers();
+        let server = app.new_buffer(0, "server".to_string(), Kind::Server);
+        for i in 0..40 {
+            app.push_line(server, Line::plain(format!("line {i}")));
+        }
+        app.switch_to(server);
+        app.viewport_rows = 10;
+        app.prepare_active_view(80, 10);
+        let buf = &mut app.current_mut().buffer;
+        buf.end_of_buffer();
+        let last = buf.last_row();
+        // The internal top can lag behind the bottom-anchored display.
+        buf.set_scroll(last);
+        let before_top = emacs::ui::buffer_display_top(buf, 10);
+        let before_row = last - before_top;
+
+        mouse(&mut app, MouseEventKind::ScrollUp, 0, 0);
+
+        let buf = &app.current().buffer;
+        let after_top = emacs::ui::buffer_display_top(buf, 10);
+        let cursor = buf.point().row
+            + (buf.point().col / buf.width().max(1))
+                * usize::from(buf.point().row == buf.last_row());
+        assert_eq!(cursor - after_top, before_row);
+        assert_eq!(buf.point().row, last - WHEEL_LINES);
     }
 
     #[test]

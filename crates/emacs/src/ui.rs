@@ -9,7 +9,7 @@ use ratatui::text::{Line as RLine, Span as RSpan, Text};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::buffer::{Color, Line, Pos, Style};
+use crate::buffer::{Buffer, Color, Line, Pos, Style};
 use crate::search::{Search, SearchDirection};
 use crate::window::{Divider, SplitAxis, WindowId, WindowTree};
 
@@ -63,6 +63,34 @@ pub fn display_top(
         top = cursor + 1 - height;
     }
     top
+}
+
+/// The first display row a buffer's window would show at `height` rows, using
+/// the same prompt and bottom-anchoring rules as the renderer.
+pub fn buffer_display_top(buffer: &Buffer, height: usize) -> usize {
+    let height = height.max(1);
+    let width = buffer.width().max(1);
+    let prompt_row = buffer.last_row();
+    let (total, cursor_display) = if buffer.is_irc() {
+        let prompt_height = buffer.line(prompt_row).char_len().div_ceil(width).max(1);
+        let point = buffer.point();
+        let cursor = if point.row == prompt_row {
+            prompt_row + point.col / width
+        } else {
+            point.row
+        };
+        (prompt_row + prompt_height, cursor)
+    } else {
+        (buffer.len(), buffer.point().row)
+    };
+    let bottom_anchored = buffer.is_irc() && buffer.scroll() + height >= buffer.len();
+    display_top(
+        buffer.scroll(),
+        total,
+        height,
+        cursor_display,
+        bottom_anchored,
+    )
 }
 
 /// Compose an activity entry's style over the (reversed) mode-line base:

@@ -209,6 +209,9 @@ pub fn rstyle(style: Style) -> RStyle {
     if style.underline {
         out = out.add_modifier(Modifier::UNDERLINED);
     }
+    if style.strikethrough {
+        out = out.add_modifier(Modifier::CROSSED_OUT);
+    }
     if style.dim {
         out = out.add_modifier(Modifier::DIM);
     }
@@ -583,6 +586,12 @@ mod tests {
         let style = window_number_style(cursor);
         assert_eq!(style.color, Color::Yellow);
         assert_eq!(style.bg, Color::Black);
+    }
+
+    #[test]
+    fn rstyle_carries_strikethrough() {
+        let style = rstyle(Style::default().strikethrough());
+        assert!(style.add_modifier.contains(Modifier::CROSSED_OUT));
     }
 
     #[test]

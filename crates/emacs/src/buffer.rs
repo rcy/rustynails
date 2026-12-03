@@ -99,6 +99,7 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
     pub dim: bool,
     pub reverse: bool,
 }
@@ -111,6 +112,7 @@ impl Style {
             bold: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             dim: false,
             reverse: false,
         }
@@ -131,6 +133,11 @@ impl Style {
         self
     }
 
+    pub const fn strikethrough(mut self) -> Self {
+        self.strikethrough = true;
+        self
+    }
+
     pub const fn reverse(mut self) -> Self {
         self.reverse = true;
         self
@@ -143,6 +150,7 @@ impl Style {
             bold: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             dim: false,
             reverse: false,
         }

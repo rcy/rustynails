@@ -18,6 +18,7 @@ use cricr_irc::{ClientCommand, ClientConfig, ClientHandle, Event};
 
 use crate::config::Config;
 use crate::history;
+use crate::mirc;
 use emacs::arg::ArgState;
 use emacs::buffer::{extract_url, Buffer, Color, Line, Pos, Span, Style};
 use emacs::input::History;
@@ -3639,12 +3640,33 @@ impl App {
         self.markup_spans(&our, text, Style::default())
     }
 
-    /// Tokenize `text`, applying `rcirc-url` (bold) to URLs and
-    /// `rcirc-nick-in-message` to whole-word occurrences of `our`. Non-marked
-    /// text uses `base` (default for chat, server color for server lines).
+    /// Tokenize `text`, applying mIRC formatting, then `rcirc-url` (bold) to
+    /// URLs and `rcirc-nick-in-message` to whole-word occurrences of `our`.
+    /// Non-marked text uses `base` (default for chat, server color for server
+    /// lines).
     fn markup_spans(&self, our: &str, text: &str, base: Style) -> (Vec<Span>, bool) {
         let mut mentioned = false;
         let mut spans = Vec::new();
+        for segment in mirc::spans(text, base) {
+            self.tokenize(
+                &segment.text,
+                our,
+                segment.style,
+                &mut mentioned,
+                &mut spans,
+            );
+        }
+        (spans, mentioned)
+    }
+
+    fn tokenize(
+        &self,
+        text: &str,
+        our: &str,
+        base: Style,
+        mentioned: &mut bool,
+        spans: &mut Vec<Span>,
+    ) {
         let mut run = String::new();
         let mut run_space: Option<bool> = None;
         for ch in text.chars() {
@@ -3652,7 +3674,7 @@ impl App {
             match run_space {
                 Some(s) if s == space => run.push(ch),
                 Some(s) => {
-                    self.emit_run(&mut run, s, our, base, &mut mentioned, &mut spans);
+                    self.emit_run(&mut run, s, our, base, mentioned, spans);
                     run.push(ch);
                     run_space = Some(space);
                 }
@@ -3663,9 +3685,8 @@ impl App {
             }
         }
         if let Some(s) = run_space {
-            self.emit_run(&mut run, s, our, base, &mut mentioned, &mut spans);
+            self.emit_run(&mut run, s, our, base, mentioned, spans);
         }
-        (spans, mentioned)
     }
 
     fn emit_run(
@@ -3771,7 +3792,9 @@ impl App {
             Span::new(" ".to_string(), Style::default()),
         ];
         spans.extend(body);
-        let mut line = Line::from_spans(spans).indented(indent);
+        let mut line = Line::from_spans(spans)
+            .indented(indent)
+            .with_source(format!("<{nick}> {text}"));
         line.time = Some(time);
         line
     }
@@ -3787,6 +3810,7 @@ impl App {
         let time = event_time(tags);
         let prefix = self.time_prefix(buf, time);
         let nstyle = self.nick_style(server, nick);
+        let source = format!("[{nick} {body}]");
         let (body, _) = self.message_spans(server, body);
         let indent = prefix.chars().count() + nick.chars().count() + 2;
         let mut spans = vec![
@@ -3797,7 +3821,7 @@ impl App {
         ];
         spans.extend(body);
         spans.push(Span::new("]".to_string(), Style::default()));
-        let mut line = Line::from_spans(spans).indented(indent);
+        let mut line = Line::from_spans(spans).indented(indent).with_source(source);
         line.time = Some(time);
         line
     }
@@ -3822,7 +3846,9 @@ impl App {
             Span::new("- ".to_string(), nstyle),
         ];
         spans.extend(body);
-        let mut line = Line::from_spans(spans).indented(indent);
+        let mut line = Line::from_spans(spans)
+            .indented(indent)
+            .with_source(format!("-{nick}- {text}"));
         line.time = Some(time);
         line
     }
@@ -3847,6 +3873,11 @@ impl App {
             head.push(' ');
             head.push_str(response);
         }
+        let source = if text.is_empty() {
+            head.clone()
+        } else {
+            format!("{head} {text}")
+        };
         let indent = prefix.chars().count() + head.chars().count() + usize::from(!text.is_empty());
         let mut spans = vec![
             Span::new(prefix, self.theme.timestamp),
@@ -3860,7 +3891,7 @@ impl App {
             let (body, _) = self.markup_spans(&our, text, self.theme.server);
             spans.extend(body);
         }
-        let mut line = Line::from_spans(spans).indented(indent);
+        let mut line = Line::from_spans(spans).indented(indent).with_source(source);
         line.time = Some(time);
         line
     }
@@ -4892,6 +4923,9 @@ fn month_index(time: i64) -> i32 {
 /// A cached logical line's body: its text minus the timestamp column (which is
 /// the line's first span and is re-rendered on load).
 fn line_body(line: &Line) -> String {
+    if let Some(source) = &line.source {
+        return source.clone();
+    }
     if line.spans.len() <= 1 {
         return line.text();
     }
@@ -8567,6 +8601,42 @@ mod tests {
         assert!(url_spans
             .iter()
             .any(|s| s.style.bold && s.text == "https://example.com/x"));
+    }
+
+    #[test]
+    fn mirc_formatting_styles_chat_lines() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        let line = app.chat_line(
+            0,
+            ch,
+            &[],
+            "nick",
+            "\u{03}4red\u{03} \u{02}bold\u{02} \u{1f}under\u{1f} \u{1e}strike\u{1e}",
+        );
+        let find = |text: &str| line.spans.iter().find(|s| s.text == text).unwrap();
+        assert_eq!(find("red").style.color, Color::Rgb(0xff, 0x00, 0x00));
+        assert!(find("bold").style.bold);
+        assert!(find("under").style.underline);
+        assert!(find("strike").style.strikethrough);
+        assert!(!line.text().contains('\u{03}'));
+        assert!(!line.text().contains('\u{02}'));
+        assert!(!line.text().contains('\u{1f}'));
+        assert!(!line.text().contains('\u{1e}'));
+    }
+
+    #[test]
+    fn history_preserves_mirc_codes_for_rerendering() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        let line = app.chat_line(0, ch, &[], "nick", "\u{03}4red\u{03}");
+        let body = line_body(&line);
+        assert_eq!(body, "<nick> \u{03}4red\u{03}");
+        let rendered = app.render_log_line(ch, line.time.unwrap(), &body);
+        assert!(rendered
+            .spans
+            .iter()
+            .any(|s| s.text == "red" && s.style.color == Color::Rgb(0xff, 0x00, 0x00)));
     }
 
     #[test]

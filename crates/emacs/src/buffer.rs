@@ -203,6 +203,10 @@ pub struct Line {
     /// Rule/separator lines (`--- ... ---`, read markers) stay on one display
     /// row and are never softened into multiple rows.
     pub no_wrap: bool,
+    /// Original text, including any formatting control codes, when the line is
+    /// re-rendered later (e.g. from the scrollback cache). Not part of line
+    /// equality.
+    pub source: Option<String>,
     /// The original unwrapped line, shared by every display row produced by
     /// `wrap`. Not part of line equality.
     logical: Option<Arc<Line>>,
@@ -224,6 +228,7 @@ impl Line {
             time: None,
             urls: Vec::new(),
             no_wrap: false,
+            source: None,
             logical: None,
         }
     }
@@ -235,6 +240,7 @@ impl Line {
             time: None,
             urls: Vec::new(),
             no_wrap: false,
+            source: None,
             logical: None,
         }
     }
@@ -246,8 +252,15 @@ impl Line {
             time: None,
             urls: Vec::new(),
             no_wrap: false,
+            source: None,
             logical: None,
         }
+    }
+
+    /// Keep the original text for later re-rendering, e.g. scrollback history.
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
     }
 
     /// Set the continuation indent used when wrapping.
@@ -347,6 +360,7 @@ impl Line {
             time: self.time,
             urls: Vec::new(),
             no_wrap: false,
+            source: None,
             logical: None,
         });
         let indent = self.indent.min(width.saturating_sub(1));

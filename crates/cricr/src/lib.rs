@@ -4,4 +4,5 @@
 pub mod app;
 pub mod config;
 pub mod history;
+pub mod mirc;
 pub mod ui;

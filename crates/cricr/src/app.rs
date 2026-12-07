@@ -1519,15 +1519,17 @@ impl App {
     }
 
     /// Tell Herdr a message arrived by marking this terminal "done" (OSC 7501).
-    /// Herdr ignores a repeated state, so pass through "idle" first to make
-    /// every new message alert again after the person has looked.
+    /// Herdr treats "done" as news only when it ends a turn, i.e. follows
+    /// "working"; a repeated "done", or "idle" then "done", stays marked seen.
+    /// So report "working" first, which makes every new message alert again
+    /// after the person has looked.
     fn sync_herdr(&mut self) {
         if !std::mem::take(&mut self.herdr_pending) {
             return;
         }
         let tmux = std::env::var_os("TMUX").is_some();
         let mut out = std::io::stdout();
-        for state in ["idle", "done"] {
+        for state in ["working", "done"] {
             let _ = std::io::Write::write_all(&mut out, herdr_sequence(state, tmux).as_bytes());
         }
         let _ = std::io::Write::flush(&mut out);

@@ -636,6 +636,8 @@ pub struct App {
     history_dir: Option<PathBuf>,
     /// The terminal title last written, so it is only emitted when it changes.
     last_title: String,
+    /// A message arrived since Herdr was last told (`ui.herdr_status`).
+    herdr_pending: bool,
     /// When dirty scrollback should next be flushed by the GUI timer loop.
     history_flush_at: Instant,
     /// Runtime used to spawn network tasks. `None` when no reactor is running
@@ -704,6 +706,7 @@ impl App {
             last_push_row: 0,
             history_dir,
             last_title: String::new(),
+            herdr_pending: false,
             history_flush_at,
             runtime,
             event_tx,
@@ -1506,6 +1509,28 @@ impl App {
         }
         self.write_title("");
         self.last_title.clear();
+    }
+
+    /// Record a message from someone else, for `sync_herdr`.
+    fn note_message(&mut self, server: usize, from: &str) {
+        if self.config.ui.herdr_status && !from.eq_ignore_ascii_case(&self.our_nick(server)) {
+            self.herdr_pending = true;
+        }
+    }
+
+    /// Tell Herdr a message arrived by marking this terminal "done" (OSC 7501).
+    /// Herdr ignores a repeated state, so pass through "idle" first to make
+    /// every new message alert again after the person has looked.
+    fn sync_herdr(&mut self) {
+        if !std::mem::take(&mut self.herdr_pending) {
+            return;
+        }
+        let tmux = std::env::var_os("TMUX").is_some();
+        let mut out = std::io::stdout();
+        for state in ["idle", "done"] {
+            let _ = std::io::Write::write_all(&mut out, herdr_sequence(state, tmux).as_bytes());
+        }
+        let _ = std::io::Write::flush(&mut out);
     }
 
     fn write_title(&self, title: &str) {
@@ -4098,6 +4123,7 @@ impl App {
                 let line = self.chat_line(server, idx, &tags, &from, &text);
                 self.push_line(idx, line);
                 self.bump_activity(idx, mentioned);
+                self.note_message(server, &from);
             }
             Event::Notice {
                 from,
@@ -4122,6 +4148,7 @@ impl App {
                 let line = self.action_line(server, idx, &tags, &from, &text);
                 self.push_line(idx, line);
                 self.bump_activity(idx, mentioned);
+                self.note_message(server, &from);
             }
             Event::Ctcp {
                 from,
@@ -4455,6 +4482,7 @@ impl App {
         loop {
             self.render(terminal)?;
             self.sync_title();
+            self.sync_herdr();
             if self.should_quit {
                 self.reset_title();
                 self.shutdown();
@@ -4821,6 +4849,17 @@ fn help_lines() -> Vec<String> {
 /// The OSC 2 escape sequence that sets the terminal title. Control characters
 /// are stripped so a buffer name can never inject an escape sequence, and the
 /// result is length-capped.
+/// A Herdr status report (OSC 7501). Inside tmux it is wrapped for
+/// passthrough, which needs `set -g allow-passthrough all` (tmux 3.3+).
+fn herdr_sequence(state: &str, tmux: bool) -> String {
+    let seq = format!("\u{1b}]7501;state={state}:app=cricr\u{1b}\\");
+    if tmux {
+        format!("\u{1b}Ptmux;{}\u{1b}\\", seq.replace('\u{1b}', "\u{1b}\u{1b}"))
+    } else {
+        seq
+    }
+}
+
 fn title_sequence(title: &str) -> String {
     format!("\u{1b}]2;{}\u{7}", sanitize_title(title))
 }
@@ -6397,6 +6436,33 @@ mod tests {
             Some("\u{1b}]52;c;aGk=\u{7}")
         );
         assert_eq!(osc52_sequence(""), None);
+    }
+
+    #[test]
+    fn herdr_sequence_plain_and_tmux() {
+        assert_eq!(
+            herdr_sequence("done", false),
+            "\u{1b}]7501;state=done:app=cricr\u{1b}\\"
+        );
+        assert_eq!(
+            herdr_sequence("done", true),
+            "\u{1b}Ptmux;\u{1b}\u{1b}]7501;state=done:app=cricr\u{1b}\u{1b}\\\u{1b}\\"
+        );
+    }
+
+    #[test]
+    fn herdr_pending_only_for_others_when_enabled() {
+        let mut app = app_without_servers();
+        app.note_message(0, "alice");
+        assert!(!app.herdr_pending, "off by default");
+
+        app.config.ui.herdr_status = true;
+        let ours = app.our_nick(0);
+        app.note_message(0, &ours);
+        assert!(!app.herdr_pending, "our own messages don't count");
+
+        app.note_message(0, "alice");
+        assert!(app.herdr_pending);
     }
 
     #[test]

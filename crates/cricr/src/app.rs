@@ -133,6 +133,8 @@ pub struct Chan {
     pub unread: usize,
     /// Whether our nick was mentioned since the last visit.
     pub mentioned: bool,
+    /// Whether a direct message arrived since the last visit (Herdr `blocked`).
+    pub dm_waiting: bool,
     /// Row of the first unread line since the last visit.
     pub first_unread: Option<usize>,
     /// Row of the inserted "read up to here" separator line, if present.
@@ -218,6 +220,7 @@ impl emacs::registry::BufferHost for App {
     fn after_switch(&mut self, _old: usize, new: usize) {
         self.buffers[new].unread = 0;
         self.buffers[new].mentioned = false;
+        self.buffers[new].dm_waiting = false;
         // Follow the newest output only if we were already at the end there;
         // otherwise leave point where the user last had it.
         if self.buffers[new].buffer.at_end() {
@@ -277,6 +280,7 @@ impl emacs::registry::BufferHost for App {
             restore_view(&mut self.buffers[buffer].buffer, view);
             self.buffers[buffer].unread = 0;
             self.buffers[buffer].mentioned = false;
+            self.buffers[buffer].dm_waiting = false;
             self.next_active_origin = None;
             self.visit_seq += 1;
             self.buffers[buffer].last_visited = self.visit_seq;
@@ -638,6 +642,8 @@ pub struct App {
     last_title: String,
     /// A message arrived since Herdr was last told (`ui.herdr_status`).
     herdr_pending: bool,
+    /// Whether Herdr was last told `blocked` (an unvisited direct message).
+    herdr_blocked: bool,
     /// When dirty scrollback should next be flushed by the GUI timer loop.
     history_flush_at: Instant,
     /// Runtime used to spawn network tasks. `None` when no reactor is running
@@ -707,6 +713,7 @@ impl App {
             history_dir,
             last_title: String::new(),
             herdr_pending: false,
+            herdr_blocked: false,
             history_flush_at,
             runtime,
             event_tx,
@@ -855,6 +862,7 @@ impl App {
             nicks: Vec::new(),
             unread: 0,
             mentioned: false,
+            dm_waiting: false,
             first_unread: None,
             marker_row: None,
             idle_marked: false,
@@ -1284,6 +1292,7 @@ impl App {
         restore_view(&mut self.buffers[buffer].buffer, view);
         self.buffers[buffer].unread = 0;
         self.buffers[buffer].mentioned = false;
+        self.buffers[buffer].dm_waiting = false;
     }
 
     fn split_active_window(&mut self, axis: SplitAxis) {
@@ -1511,25 +1520,46 @@ impl App {
         self.last_title.clear();
     }
 
-    /// Record a message from someone else, for `sync_herdr`.
-    fn note_message(&mut self, server: usize, from: &str) {
-        if self.config.ui.herdr_status && !from.eq_ignore_ascii_case(&self.our_nick(server)) {
-            self.herdr_pending = true;
+    /// Record a message from someone else, for `sync_herdr`. A direct
+    /// message in a buffer we aren't viewing also waits for a visit.
+    fn note_message(&mut self, server: usize, buf: usize, from: &str) {
+        if !self.config.ui.herdr_status || from.eq_ignore_ascii_case(&self.our_nick(server)) {
+            return;
+        }
+        self.herdr_pending = true;
+        let b = &mut self.buffers[buf];
+        if b.kind == Kind::Query && buf != self.current && !b.ignore_activity {
+            b.dm_waiting = true;
         }
     }
 
-    /// Tell Herdr a message arrived by marking this terminal "done" (OSC 7501).
-    /// Herdr treats "done" as news only when it ends a turn, i.e. follows
-    /// "working"; a repeated "done", or "idle" then "done", stays marked seen.
-    /// So report "working" first, which makes every new message alert again
-    /// after the person has looked.
+    /// The Herdr status reports (OSC 7501) owed since the last call.
+    ///
+    /// An unvisited direct message is `blocked` ("Needs you") until its
+    /// buffer is visited. Otherwise each new message reports `working` then
+    /// `done`: Herdr treats "done" as news only when it ends a turn, so a
+    /// repeated "done" (or "idle" then "done") would stay marked seen.
+    fn herdr_reports(&mut self) -> &'static [&'static str] {
+        let pending = std::mem::take(&mut self.herdr_pending);
+        let blocked = self.buffers.iter().any(|b| b.dm_waiting);
+        let was_blocked = std::mem::replace(&mut self.herdr_blocked, blocked);
+        match (blocked, was_blocked, pending) {
+            (true, false, _) => &["blocked"],
+            (true, true, _) => &[],
+            (false, _, true) => &["working", "done"],
+            (false, true, false) => &["idle"],
+            (false, false, false) => &[],
+        }
+    }
+
     fn sync_herdr(&mut self) {
-        if !std::mem::take(&mut self.herdr_pending) {
+        let reports = self.herdr_reports();
+        if reports.is_empty() {
             return;
         }
         let tmux = std::env::var_os("TMUX").is_some();
         let mut out = std::io::stdout();
-        for state in ["working", "done"] {
+        for state in reports {
             let _ = std::io::Write::write_all(&mut out, herdr_sequence(state, tmux).as_bytes());
         }
         let _ = std::io::Write::flush(&mut out);
@@ -2693,6 +2723,7 @@ impl App {
             self.remove_marker(i);
             self.buffers[i].unread = 0;
             self.buffers[i].mentioned = false;
+            self.buffers[i].dm_waiting = false;
             self.buffers[i].first_unread = None;
         }
         self.message = Some(
@@ -4125,7 +4156,7 @@ impl App {
                 let line = self.chat_line(server, idx, &tags, &from, &text);
                 self.push_line(idx, line);
                 self.bump_activity(idx, mentioned);
-                self.note_message(server, &from);
+                self.note_message(server, idx, &from);
             }
             Event::Notice {
                 from,
@@ -4150,7 +4181,7 @@ impl App {
                 let line = self.action_line(server, idx, &tags, &from, &text);
                 self.push_line(idx, line);
                 self.bump_activity(idx, mentioned);
-                self.note_message(server, &from);
+                self.note_message(server, idx, &from);
             }
             Event::Ctcp {
                 from,
@@ -6455,16 +6486,44 @@ mod tests {
     #[test]
     fn herdr_pending_only_for_others_when_enabled() {
         let mut app = app_without_servers();
-        app.note_message(0, "alice");
+        app.note_message(0, 0, "alice");
         assert!(!app.herdr_pending, "off by default");
 
         app.config.ui.herdr_status = true;
         let ours = app.our_nick(0);
-        app.note_message(0, &ours);
+        app.note_message(0, 0, &ours);
         assert!(!app.herdr_pending, "our own messages don't count");
 
-        app.note_message(0, "alice");
+        app.note_message(0, 0, "alice");
         assert!(app.herdr_pending);
+    }
+
+    #[test]
+    fn herdr_dm_blocks_until_visited() {
+        let mut app = app_without_servers();
+        app.config.ui.herdr_status = true;
+        let chan = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let dm = app.new_buffer(0, "bob".to_string(), Kind::Query);
+        app.switch_to(chan);
+        assert_eq!(app.herdr_reports(), &[] as &[&str]);
+
+        // A channel message: a finished turn.
+        app.note_message(0, chan, "alice");
+        assert_eq!(app.herdr_reports(), &["working", "done"]);
+
+        // A DM elsewhere: blocked, and it stays blocked through more chatter.
+        app.note_message(0, dm, "bob");
+        assert_eq!(app.herdr_reports(), &["blocked"]);
+        app.note_message(0, chan, "alice");
+        assert_eq!(app.herdr_reports(), &[] as &[&str]);
+
+        // Visiting the DM clears it.
+        app.switch_to(dm);
+        assert_eq!(app.herdr_reports(), &["idle"]);
+
+        // A DM in the buffer we are viewing is just a message.
+        app.note_message(0, dm, "bob");
+        assert_eq!(app.herdr_reports(), &["working", "done"]);
     }
 
     #[test]
